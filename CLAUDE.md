@@ -157,6 +157,8 @@ methods, used behind `Arc<dyn Service>`), `models.rs`, `service.rs` and adapters
   (the model is held via `ModelHold`, then unloaded after `attribute_model_idle_timeout`),
   `thumbnail.rs` (drawn only by the background job; `thumbnail(id)` never draws). Transcription, embedding, classification and extraction run at upload, never
   on consumption. The transcript and attributes travel in the event; embeddings never do.
+  `upload` refuses as `DuplicateDocument`, before reading it, content already cached here or still
+  in flight (under way, or published and not consumed yet: `UploadsInFlight`).
 - **changelog** (crate-private): blind relay of encrypted events. The consume job materializes
   every other domain's state, checking the `previous_id` chain and recording applied events.
 - **folders**: validated locally, published as events, applied by a deterministic conflict
