@@ -368,8 +368,8 @@ impl Loaded {
             .context("failed to match the GLiNER model's inputs")?;
 
         let mut session = self.session.lock().unwrap_or_else(PoisonError::into_inner);
-        let outputs = session
-            .run(inputs)
+        let session: &mut Session = &mut session;
+        let outputs = onnx::exclusively(move || session.run(inputs))
             .context("failed to run the GLiNER model")?;
         let output = outputs.get(OUTPUT).ok_or_else(|| {
             ErrorKind::InvalidModel(format!("the GLiNER model has no {OUTPUT} output"))
