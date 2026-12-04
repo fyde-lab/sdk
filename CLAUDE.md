@@ -163,6 +163,9 @@ methods, used behind `Arc<dyn Service>`), `models.rs`, `service.rs` and adapters
   on consumption. The transcript and attributes travel in the event; embeddings never do.
   `upload` refuses as `DuplicateDocument`, before reading it, content already cached here or still
   in flight (under way, or published and not consumed yet: `UploadsInFlight`).
+  Which files it accepts (`.pdf` only, by extension) is `is_supported_document`, also exported so
+  clients sort out what they can't add before uploading; `upload` refuses the rest as
+  `UnsupportedDocumentExtension`.
 - **changelog** (crate-private): blind relay of encrypted events. The consume job materializes
   every other domain's state, checking the `previous_id` chain and recording applied events.
 - **folders**: validated locally, published as events, applied by a deterministic conflict
