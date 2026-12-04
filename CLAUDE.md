@@ -82,7 +82,8 @@ encrypts/decrypts, storage adapters (`storage_sqlite.rs`, `SqliteClient`) only r
   `Client::init` never waits on a download: `documents::start_model_loading` loads the embedding
   and OCR models in the background. GLiNER is never preloaded: a scraper run's setup or the first
   upload loads it, and it's unloaded once idle (`gliner.rs`). Unit tests that `init` a `Client`
-  pass a regular file as `models_dir`.
+  pass a regular file as `models_dir`. Every model run (a session's `run`, OCR's `predict`) goes
+  through `tools::onnx::exclusively`, so models take turns instead of each taking its threads.
 - Every `reqwest` client starts from `tools::http::client_builder` (rustls on `ring`). Keep
   `rustls`' default features off everywhere, or `aws-lc-rs` and its slow C build come back.
   Under `browser_emulation`, the default headers are `uagent`'s captured Firefox headers (pinned

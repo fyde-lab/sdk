@@ -236,8 +236,8 @@ impl Loaded {
         }
 
         let mut session = self.session.lock().unwrap_or_else(PoisonError::into_inner);
-        let outputs = session
-            .run(inputs)
+        let session: &mut Session = &mut session;
+        let outputs = onnx::exclusively(move || session.run(inputs))
             .context("failed to run the embedding model")?;
         let output = outputs.get(OUTPUT).ok_or_else(|| {
             ErrorKind::InvalidModel(format!("the embedding model has no {OUTPUT} output"))

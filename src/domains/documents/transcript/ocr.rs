@@ -141,8 +141,7 @@ fn read(ocr: &OAROCR, page: PageImage) -> Result<String> {
             "the page image's size doesn't match its pixels",
         ))
     })?;
-    let results = ocr
-        .predict(vec![image])
+    let results = onnx::exclusively(|| ocr.predict(vec![image]))
         .map_err(ErrorKind::Ocr)
         .context("failed to run OCR")?;
 
