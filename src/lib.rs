@@ -30,6 +30,10 @@ pub use domains::scripts::{
 };
 pub use domains::server_state::Service as ServerStateService;
 pub use domains::settings::Service as SettingsService;
+pub use domains::sources_file::{
+    ExportSourcesRequest, ImportAccount, ImportAccountStatus, ImportFolder, ImportOutcome,
+    Service as SourcesFileService, SourcesImport,
+};
 pub use domains::usage::{Service as UsageService, Usage};
 pub use domains::users::{
     LoginOutcome, OpenSession, PasswordAnalysis, PasswordStrength, Service as UsersService,
@@ -203,6 +207,7 @@ pub struct Client {
     server_state: Arc<dyn ServerStateService>,
     sessions: Arc<SessionsClient>,
     settings: Arc<dyn SettingsService>,
+    sources_file: Arc<dyn SourcesFileService>,
     usage: Arc<dyn UsageService>,
     users: Arc<dyn UsersService>,
     /// The on-device models' background loading started by `init` (unless
@@ -307,6 +312,7 @@ impl Client {
             changelog.clone(),
             folders.clone(),
         );
+        let sources_file = domains::sources_file::init(scripts.clone(), folders.clone());
         let usage = domains::usage::init(channel.clone(), sessions.clone());
         let attributes = domains::documents::attributes::init(channel.clone(), sessions.clone());
         let documents = domains::documents::init(
@@ -381,6 +387,7 @@ impl Client {
             server_state,
             sessions,
             settings: domains::settings::public(settings),
+            sources_file,
             usage,
             users,
             _model_loading: model_loading,
@@ -427,6 +434,12 @@ impl Client {
     /// Returns a reference to the client's scripts service.
     pub fn scripts(&self) -> &dyn ScriptsService {
         self.scripts.as_ref()
+    }
+
+    /// Returns a reference to the client's sources file service: exporting
+    /// installations to an encrypted file, and importing one.
+    pub fn sources_file(&self) -> &dyn SourcesFileService {
+        self.sources_file.as_ref()
     }
 
     /// Returns a reference to the client's icons service: the images shown

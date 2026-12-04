@@ -209,6 +209,13 @@ macro_rules! for_each_error_code {
             /// A script was installed with a value outside the choices one
             /// of its parameters is restricted to.
             InvalidScriptParameterChoice = 5013,
+            /// A file opened as a sources file isn't one, or is damaged.
+            InvalidSourcesFile = 5014,
+            /// A sources file's password doesn't open it.
+            SourcesFileWrongPassword = 5015,
+            /// A sources file was written by a newer version of Fyde than
+            /// this one can read.
+            SourcesFileTooNew = 5016,
         }
     };
 }
@@ -328,6 +335,12 @@ pub(crate) enum ErrorKind {
         script_id: uuid::Uuid,
         parameter: String,
     },
+    #[error("invalid sources file: {0}")]
+    InvalidSourcesFile(String),
+    #[error("the password doesn't open this sources file")]
+    SourcesFileWrongPassword,
+    #[error("sources file version {0} is newer than this SDK reads")]
+    SourcesFileTooNew(u8),
     #[error("invalid changelog event: {0}")]
     InvalidChangelogEvent(String),
     #[error("invalid document type: {0:?}")]
@@ -455,6 +468,9 @@ impl ErrorKind {
             ErrorKind::InvalidScriptParameterChoice { .. } => {
                 ErrorCode::InvalidScriptParameterChoice
             }
+            ErrorKind::InvalidSourcesFile(_) => ErrorCode::InvalidSourcesFile,
+            ErrorKind::SourcesFileWrongPassword => ErrorCode::SourcesFileWrongPassword,
+            ErrorKind::SourcesFileTooNew(_) => ErrorCode::SourcesFileTooNew,
             ErrorKind::InvalidChangelogEvent(_) => ErrorCode::InvalidChangelogEvent,
             ErrorKind::InvalidDocumentType(_) => ErrorCode::InvalidDocumentType,
             ErrorKind::DocumentNotFound(_) => ErrorCode::DocumentNotFound,

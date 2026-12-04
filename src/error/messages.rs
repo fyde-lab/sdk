@@ -273,6 +273,18 @@ pub(super) fn user_message(code: ErrorCode, language: Language) -> &'static str 
             "This account isn't set up on this device yet.",
             "Ce compte n'est pas encore configuré sur cet appareil.",
         ),
+        ErrorCode::InvalidSourcesFile => (
+            "This isn't a Fyde sources file, or it's damaged.",
+            "Ce n'est pas un fichier de sources Fyde, ou il est abîmé.",
+        ),
+        ErrorCode::SourcesFileWrongPassword => (
+            "This password doesn't open this file. Check it, or ask whoever exported it.",
+            "Ce mot de passe n'ouvre pas ce fichier. Vérifiez-le, ou demandez-le à qui l'a exporté.",
+        ),
+        ErrorCode::SourcesFileTooNew => (
+            "This file was made by a newer version of Fyde: update the app to open it.",
+            "Ce fichier vient d'une version plus récente de Fyde : mettez l'application à jour pour l'ouvrir.",
+        ),
         ErrorCode::InvalidInstallationLabel => (
             "An account name must be at most 60 characters long.",
             "Le nom d'un compte doit faire au plus 60 caractères.",
