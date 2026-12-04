@@ -154,7 +154,7 @@ mod tests {
     use mockall::predicate::eq;
 
     use super::super::storage::MockStorage;
-    use super::super::{MASTER_KEY_SECRET, SESSION_TOKEN_SECRET};
+    use super::super::{MASTER_KEY_SECRET, MCP_SERVER_TOKEN_SECRET, SESSION_TOKEN_SECRET};
     use super::*;
     use crate::{ErrorCode, ErrorKind};
 
@@ -398,15 +398,20 @@ mod tests {
             .with(eq(MASTER_KEY_SECRET))
             .times(1)
             .return_once(|_| Err(keystore_error()));
-        secure
-            .expect_delete()
-            .with(eq(SESSION_TOKEN_SECRET))
-            .times(1)
-            .return_once(|_| Ok(()));
+        for key in [SESSION_TOKEN_SECRET, MCP_SERVER_TOKEN_SECRET] {
+            secure
+                .expect_delete()
+                .with(eq(key))
+                .times(1)
+                .return_once(|_| Ok(()));
+        }
         // The store still answers, so the failed delete is reported.
         secure.expect_get().return_once(|_| Ok(None));
         let mut database = MockStorage::new();
-        database.expect_delete().times(2).returning(|_| Ok(()));
+        database
+            .expect_delete()
+            .times(ALL_SECRETS.len())
+            .returning(|_| Ok(()));
         let client = SecretsClient::new(Some(secure), database);
 
         assert!(client.clear().await.is_err());
@@ -418,7 +423,10 @@ mod tests {
         secure.expect_delete().returning(|_| Err(keystore_error()));
         secure.expect_get().returning(|_| Err(keystore_error()));
         let mut database = MockStorage::new();
-        database.expect_delete().times(2).returning(|_| Ok(()));
+        database
+            .expect_delete()
+            .times(ALL_SECRETS.len())
+            .returning(|_| Ok(()));
         let client = SecretsClient::new(Some(secure), database);
 
         client.clear().await.unwrap();
