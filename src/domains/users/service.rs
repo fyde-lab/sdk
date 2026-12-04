@@ -44,7 +44,7 @@ fn analyze_password(password: &str) -> PasswordAnalysis {
 
 /// Refuses a new password [`analyze_password`] rates
 /// [`PasswordStrength::Weak`].
-fn ensure_strong_enough(password: &str) -> Result<()> {
+pub(crate) fn ensure_strong_enough(password: &str) -> Result<()> {
     let analysis = analyze_password(password);
     if analysis.is_accepted() {
         Ok(())

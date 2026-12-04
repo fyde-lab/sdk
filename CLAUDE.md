@@ -196,6 +196,14 @@ methods, used behind `Arc<dyn Service>`), `models.rs`, `service.rs` and adapters
   without the run's name (scrubbed from its log too) or start time
   (`reports::service::report_json`, at most 1 MiB).
   `crate::init_dev_scrapers` (for `../scripts`) runs scrapers without a `Client`.
+- **sources_file**: no transport. Exports installations (script, label, parameters, secrets
+  optional, folder as a path of names + top-level appearance) to an encrypted file (`crypto.rs`:
+  versioned header, Argon2id with bounded costs from the header, AES-256-GCM over the header as
+  AAD) and imports one: `open` checks each account against this vault (offered, already
+  installed by identifier, missing required parameters, folder levels matched case-insensitively),
+  `import` creates the missing folders (waiting for each to sync before a child or an install),
+  then enables and installs each account, going on past a refusal. The file never reaches the
+  server; its format is a wire format: never break version 1, bump the version instead.
 - **icons** (read-through cache, never revalidated), **settings** (callers' keys are prefixed
   `app.`), **server_state** (never fails), **usage** (never cached).
 
