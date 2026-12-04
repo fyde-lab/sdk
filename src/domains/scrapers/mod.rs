@@ -109,12 +109,12 @@ pub trait Service: Send + Sync {
     /// a failed run clears them, so the next run starts logged out instead
     /// of replaying a half-finished login or a revoked session.
     ///
-    /// `debug_http_dump` opts this run's `fyde.http.get/post_form/post_json`
-    /// calls into also recording the *response* body in the per-run debug
-    /// report, on top of the method/url/status/timing always recorded.
-    /// Request headers, form/JSON values and download bodies are never
-    /// recorded, since they routinely carry credentials/session cookies —
-    /// see `host::http::table`'s doc comment.
+    /// The per-run debug report records every `fyde.http.get/post_form/
+    /// post_json` response body and the HTML of every page `fyde.browser:open`
+    /// loads, on top of each call's method/url/status/timing. Request
+    /// headers, form/JSON values and download bodies are never recorded,
+    /// since they routinely carry credentials/session cookies — see
+    /// `host::http::table`'s doc comment.
     ///
     /// `browser_emulation` makes `fyde.http` send a desktop Firefox's
     /// navigation headers (`User-Agent`, `Accept-Language`, `Sec-Fetch-*`...,
@@ -158,7 +158,6 @@ pub trait Service: Send + Sync {
         name: &str,
         script: &str,
         parameters: Value,
-        debug_http_dump: bool,
         browser_emulation: bool,
         follow_redirects: bool,
         allowed_domains: Vec<String>,
@@ -172,8 +171,8 @@ pub trait Service: Send + Sync {
     /// user's accounts on a site has its own, and runs of different
     /// installations of the same script go in parallel. Every document it
     /// saves is filed within the installation's folder, if it has one (see
-    /// `InstalledScript::folder_id`). The browser stays hidden and no HTTP
-    /// bodies are dumped.
+    /// `InstalledScript::folder_id`). The browser stays hidden; its report
+    /// records response bodies as [`Self::run`]'s does.
     async fn run_installed(&self, installed: &InstalledScript) -> Result<()>;
 
     /// Stops the run going on under `name` (an installation's id, for

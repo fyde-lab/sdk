@@ -34,18 +34,15 @@ const DEFAULT_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
 /// navigation the page makes on its own afterwards (link clicks, redirects,
 /// popups) is gated separately by `browser::driver`'s navigation handlers.
 ///
-/// `debug_http_dump` (forwarded from `Service::run`'s own parameter, the
-/// same one that opts `fyde.http` into dumping response bodies — see
-/// `host::http::table`'s doc comment) additionally records the page's HTML
-/// right after a successful `open`, under the `browser_open` report entry's
-/// `html` field — enable it only for a trusted, local debugging run.
+/// A successful `open` also records the page's HTML right after it loads,
+/// under the `browser_open` report entry's `html` field, the way `fyde.http`
+/// records every response body (see `host::http::table`'s doc comment).
 pub(super) fn table(
     lua: &Lua,
     browser: Arc<dyn BrowserService>,
     recorder: Arc<Recorder>,
     runtime: Handle,
     stop: StopSignal,
-    debug_http_dump: bool,
     allowed_domains: Arc<Vec<String>>,
 ) -> LuaResult<Table> {
     let out = lua.create_table()?;
@@ -68,17 +65,11 @@ pub(super) fn table(
             match &result {
                 Ok(()) => {
                     let mut entry = json!({ "url": redact_url(&url) });
-                    // Mirrors `fyde.http`'s own `debug_http_dump` dump (see
-                    // `host::http::table`'s doc comment): opt-in only,
-                    // for a trusted local debugging run, since a page's
-                    // HTML can carry session-bound content.
-                    if debug_http_dump {
-                        let html = open_stop.block_on(&open_runtime, open_browser.html())?;
-                        if let Ok(html) = html
-                            && let Value::Object(fields) = &mut entry
-                        {
-                            fields.insert("html".into(), Value::String(html));
-                        }
+                    let html = open_stop.block_on(&open_runtime, open_browser.html())?;
+                    if let Ok(html) = html
+                        && let Value::Object(fields) = &mut entry
+                    {
+                        fields.insert("html".into(), Value::String(html));
                     }
                     open_recorder.record("browser_open", entry);
                 }
@@ -247,41 +238,7 @@ mod tests {
     }
 
     #[test]
-    fn open_calls_the_service_and_records_a_report_entry() {
-        let mut browser = MockService::new();
-        browser
-            .expect_open()
-            .with(eq("https://example.com/login"))
-            .times(1)
-            .returning(|_| Ok(()));
-
-        let runtime = runtime();
-        let lua = Lua::new();
-        let recorder = Arc::new(Recorder::new("didaxis"));
-        let browser_table = table(
-            &lua,
-            Arc::new(browser),
-            recorder.clone(),
-            runtime.handle().clone(),
-            StopSignal::new(),
-            false,
-            allowed_domains(),
-        )
-        .unwrap();
-        lua.globals().set("browser", browser_table).unwrap();
-
-        lua.load(r#"browser:open("https://example.com/login")"#)
-            .exec()
-            .unwrap();
-
-        let entries = recorder.entries();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].event, "browser_open");
-        assert!(entries[0].value.get("html").is_none());
-    }
-
-    #[test]
-    fn open_dumps_the_pages_html_when_debug_http_dump_is_set() {
+    fn open_calls_the_service_and_records_the_pages_html() {
         let mut browser = MockService::new();
         browser
             .expect_open()
@@ -302,7 +259,6 @@ mod tests {
             recorder.clone(),
             runtime.handle().clone(),
             StopSignal::new(),
-            true,
             allowed_domains(),
         )
         .unwrap();
@@ -335,7 +291,6 @@ mod tests {
             recorder.clone(),
             runtime.handle().clone(),
             StopSignal::new(),
-            false,
             allowed_domains(),
         )
         .unwrap();
@@ -369,7 +324,6 @@ mod tests {
             recorder,
             runtime.handle().clone(),
             StopSignal::new(),
-            false,
             allowed_domains(),
         )
         .unwrap();
@@ -400,7 +354,6 @@ mod tests {
             recorder,
             runtime.handle().clone(),
             StopSignal::new(),
-            false,
             allowed_domains(),
         )
         .unwrap();
@@ -429,7 +382,6 @@ mod tests {
             recorder,
             runtime.handle().clone(),
             StopSignal::new(),
-            false,
             allowed_domains(),
         )
         .unwrap();
@@ -454,7 +406,6 @@ mod tests {
             recorder.clone(),
             runtime.handle().clone(),
             StopSignal::new(),
-            false,
             allowed_domains(),
         )
         .unwrap();
@@ -487,7 +438,6 @@ mod tests {
             recorder,
             runtime.handle().clone(),
             StopSignal::new(),
-            false,
             allowed_domains(),
         )
         .unwrap();
@@ -514,7 +464,6 @@ mod tests {
             recorder,
             runtime.handle().clone(),
             StopSignal::new(),
-            false,
             allowed_domains(),
         )
         .unwrap();
@@ -541,7 +490,6 @@ mod tests {
             recorder.clone(),
             runtime.handle().clone(),
             StopSignal::new(),
-            false,
             allowed_domains(),
         )
         .unwrap();
@@ -571,7 +519,6 @@ mod tests {
             recorder,
             runtime.handle().clone(),
             StopSignal::new(),
-            false,
             allowed_domains(),
         )
         .unwrap();
@@ -602,7 +549,6 @@ mod tests {
             recorder.clone(),
             runtime.handle().clone(),
             StopSignal::new(),
-            false,
             allowed_domains(),
         )
         .unwrap();
@@ -642,7 +588,6 @@ mod tests {
             recorder,
             runtime.handle().clone(),
             StopSignal::new(),
-            false,
             allowed_domains(),
         )
         .unwrap();
@@ -669,7 +614,6 @@ mod tests {
             recorder,
             runtime.handle().clone(),
             StopSignal::new(),
-            false,
             allowed_domains(),
         )
         .unwrap();
