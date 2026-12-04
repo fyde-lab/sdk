@@ -1708,16 +1708,27 @@ fn search_terms(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Validates that `name`'s extension is a supported document type; only
-/// `.pdf` is currently accepted.
-fn check_extension(name: &std::path::Path) -> Result<()> {
-    let extension = name
-        .extension()
+/// Whether [`Service::upload`] accepts a file named `name`, judged by its
+/// extension alone (any case); only `.pdf` is currently accepted. Lets a
+/// caller sort out the files it can't add before uploading any, without
+/// knowing the rule itself.
+pub fn is_supported_document(name: &std::path::Path) -> bool {
+    extension_of(name) == "pdf"
+}
+
+/// `name`'s extension, lowercased; empty without one.
+fn extension_of(name: &std::path::Path) -> String {
+    name.extension()
         .and_then(|extension| extension.to_str())
         .unwrap_or_default()
-        .to_ascii_lowercase();
-    if extension != "pdf" {
-        return Err(ErrorKind::UnsupportedDocumentExtension(extension).into());
+        .to_ascii_lowercase()
+}
+
+/// Validates that `name`'s extension is a supported document type (see
+/// [`is_supported_document`]).
+fn check_extension(name: &std::path::Path) -> Result<()> {
+    if !is_supported_document(name) {
+        return Err(ErrorKind::UnsupportedDocumentExtension(extension_of(name)).into());
     }
     Ok(())
 }
@@ -2098,6 +2109,16 @@ mod tests {
     /// An [`Indexer`] fake for tests that never sync.
     fn unused_indexer() -> Arc<dyn Indexer> {
         Arc::new(MockIndexer::new())
+    }
+
+    #[test]
+    fn is_supported_document_accepts_pdfs_in_any_case_only() {
+        use std::path::Path;
+        assert!(is_supported_document(Path::new("bill.pdf")));
+        assert!(is_supported_document(Path::new("Scans/BILL.PDF")));
+        assert!(!is_supported_document(Path::new("photo.jpg")));
+        assert!(!is_supported_document(Path::new("pdf")));
+        assert!(!is_supported_document(Path::new("archive.pdf.zip")));
     }
 
     /// An [`AttributesService`] fake accepting any attributes, for tests
