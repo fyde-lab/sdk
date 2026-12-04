@@ -247,7 +247,6 @@ impl Service for ScrapersClient {
             script.script(),
             parameters,
             RunOptions {
-                debug_http_dump: false,
                 browser_emulation: INSTALLED_BROWSER_EMULATION,
                 follow_redirects: INSTALLED_FOLLOW_REDIRECTS,
                 allowed_domains: script.allowed_domains().to_vec(),
@@ -267,7 +266,6 @@ impl Service for ScrapersClient {
         name: &str,
         script: &str,
         parameters: Value,
-        debug_http_dump: bool,
         browser_emulation: bool,
         follow_redirects: bool,
         allowed_domains: Vec<String>,
@@ -278,7 +276,6 @@ impl Service for ScrapersClient {
             script,
             parameters,
             RunOptions {
-                debug_http_dump,
                 browser_emulation,
                 follow_redirects,
                 allowed_domains,
@@ -848,7 +845,6 @@ mod tests {
                 "didaxis",
                 TRIVIAL_SCRIPT,
                 json!({}),
-                false,
                 true,
                 true,
                 Vec::new(),
@@ -882,7 +878,6 @@ mod tests {
                 "didaxis",
                 script,
                 json!({"username": "alice"}),
-                false,
                 true,
                 true,
                 Vec::new(),
@@ -1039,16 +1034,7 @@ mod tests {
         "#;
 
         let result = client
-            .run(
-                "didaxis",
-                script,
-                json!({}),
-                false,
-                true,
-                true,
-                Vec::new(),
-                false,
-            )
+            .run("didaxis", script, json!({}), true, true, Vec::new(), false)
             .await;
 
         assert_eq!(
@@ -1099,16 +1085,7 @@ mod tests {
         "#;
 
         let result = client
-            .run(
-                "didaxis",
-                script,
-                json!({}),
-                false,
-                true,
-                true,
-                Vec::new(),
-                false,
-            )
+            .run("didaxis", script, json!({}), true, true, Vec::new(), false)
             .await;
 
         assert!(result.is_err());
@@ -1150,16 +1127,7 @@ mod tests {
         "#;
 
         client
-            .run(
-                "didaxis",
-                script,
-                json!({}),
-                false,
-                true,
-                true,
-                Vec::new(),
-                false,
-            )
+            .run("didaxis", script, json!({}), true, true, Vec::new(), false)
             .await
             .unwrap();
 
@@ -1217,16 +1185,7 @@ mod tests {
 
     async fn run_script_named(client: &ScrapersClient, name: &str, script: &str) -> Result<()> {
         client
-            .run(
-                name,
-                script,
-                json!({}),
-                false,
-                true,
-                true,
-                Vec::new(),
-                false,
-            )
+            .run(name, script, json!({}), true, true, Vec::new(), false)
             .await
     }
 
@@ -1392,7 +1351,6 @@ mod tests {
                 name,
                 ASKING_SCRIPT,
                 json!({}),
-                false,
                 true,
                 true,
                 Vec::new(),
@@ -1503,7 +1461,6 @@ mod tests {
                 "didaxis",
                 "return {}",
                 json!({}),
-                false,
                 true,
                 true,
                 Vec::new(),
@@ -1634,7 +1591,6 @@ mod tests {
                     "didaxis",
                     script,
                     json!({}),
-                    false,
                     true,
                     true,
                     vec!["example.com".to_string()],
@@ -1741,16 +1697,7 @@ mod tests {
         "#;
 
         let result = client
-            .run(
-                "didaxis",
-                script,
-                json!({}),
-                false,
-                true,
-                true,
-                Vec::new(),
-                false,
-            )
+            .run("didaxis", script, json!({}), true, true, Vec::new(), false)
             .await;
 
         assert!(result.is_err());
@@ -1780,7 +1727,6 @@ mod tests {
                 "didaxis",
                 script,
                 json!({}),
-                false,
                 true,
                 true,
                 vec!["allowed.example.com".to_string()],

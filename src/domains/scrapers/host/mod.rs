@@ -180,12 +180,9 @@ pub(super) struct HostConfig {
 /// `fyde.http`, `fyde.progress`, `fyde.input` and `fyde.browser` each also
 /// write an entry to `recorder` — the `reports` sub-domain's per-run debug
 /// report, `demo-rust-fyde`'s `Report` brought back (`service.rs` saves it
-/// once the script's `run` function returns). `debug_http_dump` is
-/// forwarded to `fyde.http` and `fyde.browser` (see `host::http::table` and
-/// `host::browser::table`) — it opts this run into also recording response
-/// bodies for `fyde.http`, and the opened page's HTML for
-/// `fyde.browser:open`, on top of the method/url/status/timing always
-/// recorded. `browser_emulation` and `follow_redirects` are forwarded to
+/// once the script's `run` function returns), including `fyde.http`'s
+/// response bodies and the HTML of each page `fyde.browser:open` loads (see
+/// `host::http::table` and `host::browser::table`). `browser_emulation` and `follow_redirects` are forwarded to
 /// `fyde.http` only — they toggle its browser headers (`uagent`'s) and whether the
 /// client automatically follows HTTP redirects.
 /// `allowed_domains` is forwarded to both `fyde.http` and `fyde.browser` —
@@ -267,15 +264,7 @@ pub(super) fn install(lua: &Lua, config: HostConfig) -> Result<Installed> {
     .context("installing fyde.save_document")?;
     fyde.set(
         "browser",
-        browser::table(
-            lua,
-            browser,
-            recorder,
-            runtime,
-            stop,
-            options.debug_http_dump,
-            allowed_domains,
-        )?,
+        browser::table(lua, browser, recorder, runtime, stop, allowed_domains)?,
     )
     .context("installing fyde.browser")?;
     fyde.set("helpers", helpers::table(lua)?)

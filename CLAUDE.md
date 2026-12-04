@@ -71,7 +71,8 @@ encrypts/decrypts, storage adapters (`storage_sqlite.rs`, `SqliteClient`) only r
 - Lua VMs are built only with `tools::sandbox::new_vm` and scripts loaded only with
   `sandbox::load_source`. Never use `Lua::new*` / `lua.load`, which would run precompiled bytecode.
 - Scraper reports never record request headers, request/download bodies, form values or
-  `fyde.input.ask` answers. Response bodies are recorded only with `debug_http_dump`. Every logged
+  `fyde.input.ask` answers. They always record `fyde.http`'s text response bodies and each page
+  `fyde.browser:open` loads, so a failed run's report shows what the site answered. Every logged
   or reported URL goes through `reports::redact_url`, and `reqwest` errors are recorded
   `without_url()`.
 - `allowed_domains` fails closed: an empty list allows no host, and an IP literal only matches
