@@ -6,6 +6,7 @@ use tonic::transport::Channel;
 use zeroize::Zeroizing;
 
 use crate::domains::documents::{EmbeddingCache, Service as DocumentsService};
+use crate::domains::mcp::Lifecycle as McpLifecycle;
 use crate::domains::secrets::{MASTER_KEY_SECRET, SecretLocation, Service as SecretsService};
 use crate::domains::sessions::{ExpiredSessionHandler, Service as SessionsService, SessionsClient};
 use crate::domains::settings::Service as SettingsService;
@@ -135,6 +136,7 @@ pub struct UsersClient {
     local_files: Arc<dyn LocalFiles>,
     documents: Arc<dyn DocumentsService>,
     embedding_cache: Arc<dyn EmbeddingCache>,
+    mcp: Arc<dyn McpLifecycle>,
     /// Whether `create`/`login` start changelog consumption themselves
     /// (see [`crate::BackgroundJobs::sync`]).
     auto_sync: bool,
@@ -146,7 +148,8 @@ impl UsersClient {
     /// in `secrets` and its role in `settings`; the session token is
     /// persisted, and outgoing calls authenticated, via `sessions`;
     /// `secrets` and `embedding_cache` are cleared, `local_db` wiped and
-    /// `local_files` deleted on `logout`; and changelog
+    /// `local_files` deleted on `logout`, once the local MCP server `mcp`
+    /// is stopped; and changelog
     /// consumption on `documents` is started by `create`/`login` (unless
     /// `auto_sync` is off) and stopped by `logout`.
     #[allow(clippy::too_many_arguments)]
@@ -159,6 +162,7 @@ impl UsersClient {
         local_files: Arc<dyn LocalFiles>,
         documents: Arc<dyn DocumentsService>,
         embedding_cache: Arc<dyn EmbeddingCache>,
+        mcp: Arc<dyn McpLifecycle>,
         auto_sync: bool,
     ) -> Result<Self> {
         Ok(Self {
@@ -171,6 +175,7 @@ impl UsersClient {
             local_files,
             documents,
             embedding_cache,
+            mcp,
             auto_sync,
         })
     }
@@ -179,7 +184,8 @@ impl UsersClient {
     /// [`OpaqueClient`] implementations, for testing against
     /// [`super::grpc_client::MockFydeClient`]/[`super::crypto::MockOpaqueClient`]
     /// instead of a live server and real cryptography. Its embedding cache
-    /// panics on any call (see [`Self::with_embedding_cache`]).
+    /// and local MCP server panic on any call (see
+    /// [`Self::with_embedding_cache`], [`Self::with_mcp`]).
     #[cfg(test)]
     fn with_deps(
         grpc: impl FydeClient + 'static,
@@ -200,6 +206,7 @@ impl UsersClient {
             local_files,
             documents,
             embedding_cache: Arc::new(crate::domains::documents::MockEmbeddingCache::new()),
+            mcp: Arc::new(crate::domains::mcp::MockLifecycle::new()),
             auto_sync: true,
         }
     }
@@ -213,6 +220,12 @@ impl UsersClient {
     #[cfg(test)]
     fn with_embedding_cache(mut self, embedding_cache: impl EmbeddingCache + 'static) -> Self {
         self.embedding_cache = Arc::new(embedding_cache);
+        self
+    }
+
+    #[cfg(test)]
+    fn with_mcp(mut self, mcp: impl McpLifecycle + 'static) -> Self {
+        self.mcp = Arc::new(mcp);
         self
     }
 
@@ -255,6 +268,9 @@ impl UsersClient {
     /// others' data behind. Changelog consumption must already be stopped,
     /// so it can't write back what's being wiped.
     async fn clear_local_state(&self) -> Result<()> {
+        // First, so no assistant reads or writes the vault meanwhile. The
+        // wipe below disables it (its port and token go with it).
+        self.mcp.shutdown().await;
         let cleared = self
             .secrets
             .clear()
@@ -812,6 +828,7 @@ mod tests {
     use super::super::grpc_client::MockFydeClient;
     use super::*;
     use crate::domains::documents::MockEmbeddingCache;
+    use crate::domains::mcp::MockLifecycle;
     use crate::domains::secrets::{MockService as MockSecretsService, SESSION_TOKEN_SECRET};
     use crate::domains::settings::MockService as MockSettingsService;
     use crate::tools::client_dir::MockLocalFiles;
@@ -840,6 +857,14 @@ mod tests {
         let mut cache = MockEmbeddingCache::new();
         cache.expect_clear().times(1).return_const(());
         cache
+    }
+
+    /// A local MCP server expecting to be shut down exactly once, and
+    /// nothing else.
+    fn stopped_mcp() -> MockLifecycle {
+        let mut mcp = MockLifecycle::new();
+        mcp.expect_shutdown().times(1).return_const(());
+        mcp
     }
 
     /// A [`DocumentsService`] fake recording whether
@@ -2182,7 +2207,8 @@ mod tests {
             Arc::new(local_files),
             Arc::new(RecordingDocuments::default()),
         )
-        .with_embedding_cache(cleared_cache());
+        .with_embedding_cache(cleared_cache())
+        .with_mcp(stopped_mcp());
 
         client.logout().await.unwrap();
     }
@@ -2219,7 +2245,45 @@ mod tests {
             Arc::new(local_files),
             Arc::new(RecordingDocuments::default()),
         )
-        .with_embedding_cache(cache);
+        .with_embedding_cache(cache)
+        .with_mcp(stopped_mcp());
+
+        client.logout().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn logout_stops_the_local_mcp_server_before_clearing_the_secrets() {
+        let mut mock_grpc = MockFydeClient::new();
+        mock_grpc.expect_logout().times(1).returning(|| Ok(()));
+
+        let mut order = mockall::Sequence::new();
+        let mut mcp = MockLifecycle::new();
+        mcp.expect_shutdown()
+            .times(1)
+            .in_sequence(&mut order)
+            .return_const(());
+        let mut secrets = secrets_with_open_session();
+        secrets
+            .expect_clear()
+            .times(1)
+            .in_sequence(&mut order)
+            .returning(|| Ok(()));
+        let mut local_db = MockLocalDatabase::new();
+        local_db.expect_wipe().times(1).returning(|| Ok(()));
+        let mut local_files = MockLocalFiles::new();
+        local_files.expect_clear().times(1).returning(|| Ok(()));
+
+        let client = UsersClient::with_deps(
+            mock_grpc,
+            MockOpaqueClient::new(),
+            Arc::new(MockSettingsService::new()),
+            Arc::new(secrets),
+            Arc::new(local_db),
+            Arc::new(local_files),
+            Arc::new(RecordingDocuments::default()),
+        )
+        .with_embedding_cache(cleared_cache())
+        .with_mcp(mcp);
 
         client.logout().await.unwrap();
     }
@@ -2248,7 +2312,8 @@ mod tests {
             Arc::new(local_files),
             Arc::new(RecordingDocuments::default()),
         )
-        .with_embedding_cache(cleared_cache());
+        .with_embedding_cache(cleared_cache())
+        .with_mcp(stopped_mcp());
 
         client.logout().await.unwrap();
     }
@@ -2277,7 +2342,8 @@ mod tests {
             Arc::new(local_files),
             Arc::new(RecordingDocuments::default()),
         )
-        .with_embedding_cache(cleared_cache());
+        .with_embedding_cache(cleared_cache())
+        .with_mcp(stopped_mcp());
 
         assert!(client.logout().await.is_err());
     }
@@ -2306,7 +2372,8 @@ mod tests {
             Arc::new(local_files),
             Arc::new(RecordingDocuments::default()),
         )
-        .with_embedding_cache(cleared_cache());
+        .with_embedding_cache(cleared_cache())
+        .with_mcp(stopped_mcp());
 
         assert!(client.logout().await.is_err());
     }
@@ -2364,7 +2431,8 @@ mod tests {
             Arc::new(local_files),
             documents.clone(),
         )
-        .with_embedding_cache(cleared_cache());
+        .with_embedding_cache(cleared_cache())
+        .with_mcp(stopped_mcp());
 
         client.logout().await.unwrap();
 
@@ -2395,7 +2463,8 @@ mod tests {
             Arc::new(local_files),
             documents.clone(),
         )
-        .with_embedding_cache(cleared_cache());
+        .with_embedding_cache(cleared_cache())
+        .with_mcp(stopped_mcp());
 
         client.end_expired_session().await.unwrap();
 
@@ -2427,7 +2496,8 @@ mod tests {
             Arc::new(local_files),
             Arc::new(RecordingDocuments::default()),
         )
-        .with_embedding_cache(cleared_cache());
+        .with_embedding_cache(cleared_cache())
+        .with_mcp(stopped_mcp());
 
         let err = client.end_expired_session().await.unwrap_err();
 

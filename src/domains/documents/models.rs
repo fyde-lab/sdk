@@ -10,8 +10,9 @@ use crate::{Error, ErrorKind};
 
 /// What kind of paper a document is, independent of who issued it or which
 /// part of life it's about (an EDF bill and an Amazon order are both
-/// [`Self::Invoice`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// [`Self::Invoice`]). Its JSON Schema is the one the local MCP server's
+/// tools describe it with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DocumentType {
     Invoice,

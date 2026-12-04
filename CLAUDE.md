@@ -88,6 +88,9 @@ encrypts/decrypts, storage adapters (`storage_sqlite.rs`, `SqliteClient`) only r
   `rustls`' default features off everywhere, or `aws-lc-rs` and its slow C build come back.
   Under `browser_emulation`, the default headers are `uagent`'s captured Firefox headers (pinned
   exactly). The SDK writes no header values itself.
+- The local MCP server (`domains/mcp`) serves plaintext: it listens on `127.0.0.1` only, every
+  request needs its bearer token, and `Host`/`Origin` are checked (DNS rebinding, web pages). Never
+  loosen one of these, nor add a tool that deletes without asking.
 - Never write to `documents_fts` (triggers maintain it). A new virtual table must support
   `'delete-all'` so `SqliteClient::wipe` can clear it.
 
@@ -207,6 +210,13 @@ methods, used behind `Arc<dyn Service>`), `models.rs`, `service.rs` and adapters
   `import` creates the missing folders (waiting for each to sync before a child or an install),
   then enables and installs each account, going on past a refusal. The file never reaches the
   server; its format is a wire format: never break version 1, bump the version instead.
+- **mcp**: the local MCP server (`rmcp` Streamable HTTP on `axum`) letting AI assistants on the
+  device search, read, organize and upload documents (`tools.rs`; no tool deletes). Enabled via
+  `Client::mcp().enable(port)` (needs a session); the port is a setting, the bearer token a
+  secret, and `Client::init` starts it again (`Lifecycle::resume`, never failing init).
+  `users`' `clear_local_state` shuts it down first. `http_server.rs` binds `127.0.0.1` only,
+  checks the token in constant time, and has `rmcp` refuse foreign `Host`s and any `Origin`.
+  Never log tool arguments or results.
 - **icons** (read-through cache, never revalidated), **settings** (callers' keys are prefixed
   `app.`), **server_state** (never fails), **usage** (never cached).
 

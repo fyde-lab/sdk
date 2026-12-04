@@ -32,7 +32,8 @@ pub struct FolderAppearance {
 
 /// A top-level folder's colour, one of the design system's folder colours
 /// (each a fill and an ink, defined by the application). Serialized by name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// Its JSON Schema is the one the local MCP server's tools describe it with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 pub enum FolderColor {
     Sand,
     Green,
@@ -53,8 +54,9 @@ pub enum FolderColor {
 }
 
 /// A top-level folder's icon, one of the application's folder glyphs.
-/// Serialized by name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// Serialized by name. Its JSON Schema is the one the local MCP server's
+/// tools describe it with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 pub enum FolderIcon {
     Folder,
     Home,

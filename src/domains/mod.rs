@@ -2,6 +2,7 @@ pub(crate) mod changelog;
 pub(crate) mod documents;
 pub(crate) mod folders;
 pub(crate) mod icons;
+pub(crate) mod mcp;
 pub(crate) mod scrapers;
 pub(crate) mod scripts;
 pub(crate) mod secrets;

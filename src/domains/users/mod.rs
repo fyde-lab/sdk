@@ -515,7 +515,8 @@ pub trait Service: Send + Sync {
 /// back by every other service's gRPC transport to authenticate their own
 /// calls); `settings` holds the cached role and language preference.
 /// `secrets` and `embedding_cache` are cleared, `local_db` wiped and
-/// `local_files` deleted by `logout`. `documents`'
+/// `local_files` deleted by `logout`, once the local MCP server `mcp` is
+/// stopped. `documents`'
 /// [`DocumentsService::start_sync`] is called by `create`/`login` once a
 /// session is open (unless `auto_sync` is off), and [`DocumentsService::stop_sync`] is called by
 /// `logout` to stop that consumption again. The returned service is also
@@ -531,6 +532,7 @@ pub(crate) async fn init(
     local_files: Arc<dyn LocalFiles>,
     documents: Arc<dyn DocumentsService>,
     embedding_cache: Arc<dyn EmbeddingCache>,
+    mcp: Arc<dyn crate::domains::mcp::Lifecycle>,
     auto_sync: bool,
 ) -> Result<Arc<dyn Service>> {
     let users = Arc::new(
@@ -543,6 +545,7 @@ pub(crate) async fn init(
             local_files,
             documents,
             embedding_cache,
+            mcp,
             auto_sync,
         )
         .await
