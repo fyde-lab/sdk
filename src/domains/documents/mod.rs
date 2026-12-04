@@ -103,6 +103,7 @@ pub use models::{
 pub use models::{FakeDocument, FakeMetadata, FakeTrashedDocument};
 #[cfg(test)]
 pub(crate) use service::DocumentIndexer;
+pub use service::is_supported_document;
 #[cfg(test)]
 pub(crate) use storage::MockStorage;
 pub(crate) use storage::Storage;

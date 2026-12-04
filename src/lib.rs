@@ -13,6 +13,7 @@ pub use domains::documents::{
     DEFAULT_SIMILAR_MIN_CONFIDENCE, Document, DocumentType, EventType, FacetCount, FolderFilter,
     Metadata, SearchFacets, SearchFilters, SearchOrder, SearchQuery, Service as DocumentsService,
     SetAttributeRequest, SimilarDocument, SyncProgress, THUMBNAIL_SIDE, Thumbnail, UploadRequest,
+    is_supported_document,
 };
 pub use domains::folders::{
     CreateFolderRequest, Folder, FolderAppearance, FolderColor, FolderContents, FolderIcon,
