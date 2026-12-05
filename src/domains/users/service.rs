@@ -2530,7 +2530,8 @@ mod tests {
             Arc::new(local_files),
             Arc::new(RecordingDocuments::default()),
         )
-        .with_embedding_cache(cleared_cache());
+        .with_embedding_cache(cleared_cache())
+        .with_mcp(stopped_mcp());
 
         client.logout().await.unwrap();
     }
