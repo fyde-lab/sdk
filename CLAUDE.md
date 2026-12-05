@@ -18,7 +18,7 @@ cargo clippy --workspace --all-targets -- -D warnings  # CI: this + cargo fmt --
 xvfb-run -a cargo test -p fyde-browser-wry -- --ignored  # the real wry webview (needs a display)
 FYDE_PROTO_DIR=../server/protos cargo build  # without buf / network
 RUSTFLAGS="--cfg tokio_unstable" cargo build --features tokio-console  # tokio-console on 127.0.0.1:6669
-FYDE_TEST_MODELS_DIR=/some/dir cargo test -- --ignored multilingual_e5  # real-model tests (also: gliner_x_small, pp_ocrv5)
+FYDE_TEST_MODELS_DIR=/some/dir cargo test -- --ignored multilingual_e5  # real-model tests (also: gliner_x_base, pp_ocrv5)
 ```
 
 - Dev shell: `shell.nix` via direnv. Rust **1.95+** (`oar-ocr`'s MSRV), `protobuf`, `dbus` (the

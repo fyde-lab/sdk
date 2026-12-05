@@ -26,6 +26,10 @@ pub(crate) struct Model {
     /// (see [`ModelStore::path`]). Keeps the upstream extension, which ONNX
     /// Runtime tells formats apart by.
     pub(crate) name: &'static str,
+    /// The names it was stored under before it was replaced by another
+    /// model (a bigger one, say): their files are removed like a previous
+    /// revision's once it's downloaded.
+    pub(crate) previous_names: &'static [&'static str],
     /// Where to download it from, at a fixed revision.
     pub(crate) url: &'static str,
     /// Its exact size in bytes.
@@ -48,6 +52,7 @@ macro_rules! multilingual_e5_small_url {
 /// embeddings, inputs up to 512 tokens, prefixed `query: ` or `passage: `.
 pub(crate) const MULTILINGUAL_E5_SMALL: Model = Model {
     name: "multilingual-e5-small.onnx",
+    previous_names: &[],
     url: multilingual_e5_small_url!("onnx/model_quantized.onnx"),
     size: 118_308_185,
     sha256: "f80102d3f2a1229f387d3c81909990d8945513e347b0eab049f7de3c6f98c193",
@@ -56,34 +61,37 @@ pub(crate) const MULTILINGUAL_E5_SMALL: Model = Model {
 /// [`MULTILINGUAL_E5_SMALL`]'s tokenizer.
 pub(crate) const MULTILINGUAL_E5_SMALL_TOKENIZER: Model = Model {
     name: "multilingual-e5-small.tokenizer.json",
+    previous_names: &[],
     url: multilingual_e5_small_url!("tokenizer.json"),
     size: 17_082_730,
     sha256: "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39",
 };
 
-macro_rules! gliner_x_small_url {
+macro_rules! gliner_x_base_url {
     ($file:literal) => {
         concat!(
-            "https://huggingface.co/knowledgator/gliner-x-small/resolve/",
-            "d51a0984d11084a55f9df3899d9dbf7704f580f5/",
+            "https://huggingface.co/knowledgator/gliner-x-base/resolve/",
+            "a6c7a8fbfe2066c68d12c0480418504fde6d91d1/",
             $file
         )
     };
 }
 
-/// GLiNER-X small (Apache-2.0, mT5-small encoder), int8-quantized:
+/// GLiNER-X base (Apache-2.0, mT5-base encoder), int8-quantized:
 /// multilingual zero-shot entity spans (see `documents::gliner`).
-pub(crate) const GLINER_X_SMALL: Model = Model {
-    name: "gliner-x-small.onnx",
-    url: gliner_x_small_url!("onnx/model_quantized.onnx"),
-    size: 172_716_978,
-    sha256: "d76b3349fd4bfe44573221c0912ed459f432d14317552fdc65935dabcb833c4a",
+pub(crate) const GLINER_X_BASE: Model = Model {
+    name: "gliner-x-base.onnx",
+    previous_names: &["gliner-x-small.onnx"],
+    url: gliner_x_base_url!("onnx/model_quantized.onnx"),
+    size: 302_646_302,
+    sha256: "9850feb5ecd7ccfa3e4f1802b7c7d404f1b357cb7b6198cc014fb441e91ace43",
 };
 
-/// [`GLINER_X_SMALL`]'s tokenizer.
-pub(crate) const GLINER_X_SMALL_TOKENIZER: Model = Model {
-    name: "gliner-x-small.tokenizer.json",
-    url: gliner_x_small_url!("tokenizer.json"),
+/// [`GLINER_X_BASE`]'s tokenizer.
+pub(crate) const GLINER_X_BASE_TOKENIZER: Model = Model {
+    name: "gliner-x-base.tokenizer.json",
+    previous_names: &["gliner-x-small.tokenizer.json"],
+    url: gliner_x_base_url!("tokenizer.json"),
     size: 16_335_050,
     sha256: "619d3790cf59a0e50afdf04239db19093568fbd8d806963e35d54a8fb71d099c",
 };
@@ -92,6 +100,7 @@ pub(crate) const GLINER_X_SMALL_TOKENIZER: Model = Model {
 /// on a page image (see `documents::transcript::ocr`).
 pub(crate) const PP_OCRV5_MOBILE_DET: Model = Model {
     name: "pp-ocrv5-mobile-det.onnx",
+    previous_names: &[],
     url: concat!(
         "https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_det_onnx/resolve/",
         "e6f4fa85f00e168c862bc462aebca69eef9b3d3d/inference.onnx"
@@ -104,6 +113,7 @@ pub(crate) const PP_OCRV5_MOBILE_DET: Model = Model {
 /// line [`PP_OCRV5_MOBILE_DET`] finds. Its dictionary is embedded in the SDK.
 pub(crate) const LATIN_PP_OCRV5_MOBILE_REC: Model = Model {
     name: "latin-pp-ocrv5-mobile-rec.onnx",
+    previous_names: &[],
     url: concat!(
         "https://huggingface.co/PaddlePaddle/latin_PP-OCRv5_mobile_rec_onnx/resolve/",
         "89d3a50e2c27e2e7cceeab0e944c25c807d5db4f/inference.onnx"
@@ -367,11 +377,11 @@ pub(crate) fn file_name(model: &Model) -> String {
     format!("{}-{}", &model.sha256[..HASH_PREFIX_LEN], model.name)
 }
 
-/// Whether `name` is the file name of `model` at any revision: its name
-/// after any SHA-256 prefix (see [`file_name`]).
+/// Whether `name` is the file name of `model` at any revision: its name, or
+/// one of its previous names, after any SHA-256 prefix (see [`file_name`]).
 fn is_revision_of(name: &str, model: &Model) -> bool {
     name.split_once('-').is_some_and(|(prefix, rest)| {
-        rest == model.name
+        (rest == model.name || model.previous_names.contains(&rest))
             && prefix.len() == HASH_PREFIX_LEN
             && prefix
                 .bytes()
@@ -576,6 +586,7 @@ mod tests {
     fn model(server: &Server, path: &str, content: &[u8]) -> Model {
         Model {
             name: leak(format!("{}.onnx", random_hex(8))),
+            previous_names: &[],
             url: leak(format!("{}{path}", server.url)),
             size: content.len() as u64,
             sha256: leak(hex::encode(&Sha256::digest(content))),
@@ -881,7 +892,16 @@ mod tests {
         let served = content.clone();
         let server = serve(move |_| Reply::ok(&served)).await;
         let model = model(&server, "/model.onnx", &content);
+        let model = Model {
+            previous_names: &["replaced.onnx"],
+            ..model
+        };
         let previous = Model {
+            sha256: leak(random_hex(32)),
+            ..model
+        };
+        let replaced = Model {
+            name: "replaced.onnx",
             sha256: leak(random_hex(32)),
             ..model
         };
@@ -897,7 +917,10 @@ mod tests {
             format!("{}-{}", "F".repeat(HASH_PREFIX_LEN), model.name),
             model.name.to_string(),
         ];
-        for name in unrelated.iter().chain([&file_name(&previous)]) {
+        for name in unrelated
+            .iter()
+            .chain([&file_name(&previous), &file_name(&replaced)])
+        {
             std::fs::write(dir.path().join(name), b"kept or not").unwrap();
         }
 
@@ -1122,6 +1145,14 @@ mod tests {
     #[test]
     fn is_revision_of_matches_the_name_after_any_hash_prefix() {
         let model = MULTILINGUAL_E5_SMALL;
+        assert!(is_revision_of(
+            "0123456789abcdef-gliner-x-small.onnx",
+            &GLINER_X_BASE
+        ));
+        assert!(!is_revision_of(
+            "0123456789abcdef-gliner-x-small.onnx",
+            &GLINER_X_BASE_TOKENIZER
+        ));
 
         assert!(is_revision_of(&file_name(&model), &model));
         assert!(is_revision_of(
@@ -1155,8 +1186,8 @@ mod tests {
         let registry = [
             MULTILINGUAL_E5_SMALL,
             MULTILINGUAL_E5_SMALL_TOKENIZER,
-            GLINER_X_SMALL,
-            GLINER_X_SMALL_TOKENIZER,
+            GLINER_X_BASE,
+            GLINER_X_BASE_TOKENIZER,
             PP_OCRV5_MOBILE_DET,
             LATIN_PP_OCRV5_MOBILE_REC,
         ];

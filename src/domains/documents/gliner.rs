@@ -1,4 +1,4 @@
-//! Zero-shot entity spans from GLiNER-X small (`tools::models`), run on
+//! Zero-shot entity spans from GLiNER-X base (`tools::models`), run on
 //! device through ONNX Runtime. Ported from `doc-ai-poc`'s `gliner.rs`. Only
 //! finds the spans of a text matching labels given in plain words ("net
 //! pay", "invoice number"): which labels to look for, and what to make of the
@@ -19,7 +19,7 @@ use ort::session::{Session, SessionInputValue};
 use ort::value::Tensor;
 use tokenizers::Tokenizer;
 
-use crate::tools::models::{GLINER_X_SMALL, GLINER_X_SMALL_TOKENIZER, ModelStore};
+use crate::tools::models::{GLINER_X_BASE, GLINER_X_BASE_TOKENIZER, ModelStore};
 use crate::tools::onnx;
 use crate::{ErrorContext as _, ErrorKind, Result};
 
@@ -103,7 +103,7 @@ impl std::fmt::Debug for ModelHold {
     }
 }
 
-/// The [`SpanFinder`] running GLiNER-X small. Its session is loaded on the
+/// The [`SpanFinder`] running GLiNER-X base. Its session is loaded on the
 /// first call that needs it, and unloaded once nothing has used nor held it
 /// for its idle timeout: a call holds it while it runs.
 pub(crate) struct OnnxGliner {
@@ -165,12 +165,12 @@ impl OnnxGliner {
 
         let model = self
             .models
-            .ensure(&GLINER_X_SMALL)
+            .ensure(&GLINER_X_BASE)
             .await
             .context("failed to fetch the GLiNER model")?;
         let tokenizer = self
             .models
-            .ensure(&GLINER_X_SMALL_TOKENIZER)
+            .ensure(&GLINER_X_BASE_TOKENIZER)
             .await
             .context("failed to fetch the GLiNER model's tokenizer")?;
         let loaded = self
@@ -1150,11 +1150,11 @@ mod tests {
         Montant total TTC : 180,00 €\n\
         Payable à réception par virement.";
 
-    /// Downloads GLiNER-X small (see [`real_models`]) and looks for the
+    /// Downloads GLiNER-X base (see [`real_models`]) and looks for the
     /// total of a synthetic invoice.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "downloads a 173 MB model from Hugging Face"]
-    async fn gliner_x_small_finds_the_total_of_an_invoice() {
+    #[ignore = "downloads a 303 MB model from Hugging Face"]
+    async fn gliner_x_base_finds_the_total_of_an_invoice() {
         let (_temp, models) = real_models();
         let gliner = OnnxGliner::new(models, Duration::from_secs(60));
 
@@ -1187,11 +1187,11 @@ mod tests {
         assert!(found.windows(2).all(|pair| pair[0].2 >= pair[1].2));
     }
 
-    /// Like [`gliner_x_small_finds_the_total_of_an_invoice`], with the total
+    /// Like [`gliner_x_base_finds_the_total_of_an_invoice`], with the total
     /// pushed past the first window by a long preamble.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "downloads a 173 MB model from Hugging Face"]
-    async fn gliner_x_small_finds_the_total_of_an_invoice_past_the_first_window() {
+    #[ignore = "downloads a 303 MB model from Hugging Face"]
+    async fn gliner_x_base_finds_the_total_of_an_invoice_past_the_first_window() {
         let (_temp, models) = real_models();
         let gliner = OnnxGliner::new(models, Duration::from_secs(60));
         let preamble = "Conditions générales : les marchandises voyagent aux risques du \

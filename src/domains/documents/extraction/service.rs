@@ -878,11 +878,11 @@ mod tests {
         Salaire brut total 2 450,00\n\
         Net à payer avant impôt sur le revenu 1 912,35 €";
 
-    /// Downloads GLiNER-X small and extracts the attributes of a synthetic
+    /// Downloads GLiNER-X base and extracts the attributes of a synthetic
     /// payslip, printing what it found for tuning.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "downloads a 173 MB model from Hugging Face"]
-    async fn gliner_x_small_extracts_the_attributes_of_a_payslip() {
+    #[ignore = "downloads a 303 MB model from Hugging Face"]
+    async fn gliner_x_base_extracts_the_attributes_of_a_payslip() {
         let (_temp, models) = real_models();
         let extractor = Extractor::new(Arc::new(OnnxGliner::new(
             models,
@@ -896,6 +896,7 @@ mod tests {
 
         eprintln!("{found:?}");
         assert_eq!(found.get("net_pay"), Some(&euros(191_235)));
+        assert_eq!(found.get("gross_pay"), Some(&euros(245_000)));
         assert_eq!(found.get("period_start"), Some(&date("2024-03-01")));
         assert_eq!(found.get("period_end"), Some(&date("2024-03-31")));
     }
