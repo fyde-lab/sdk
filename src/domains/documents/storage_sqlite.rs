@@ -2101,6 +2101,103 @@ pub(super) mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn blobs_last_migration_keeps_documents_their_embeddings_and_their_index() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let mut migrator = sqlx::migrate!();
+        let full = migrator.migrations.clone();
+        let blobs_last = full
+            .iter()
+            .position(|migration| migration.description.contains("move document blobs last"))
+            .unwrap();
+        migrator.migrations = full[..blobs_last].to_vec().into();
+        migrator.run(&pool).await.unwrap();
+        let id = Uuid::now_v7().to_string();
+        sqlx::query(
+            "INSERT INTO documents (id, name, original_name, content_type, content, checksum, created_at, transcript, type, folder_id, attributes, thumbnail)
+             VALUES (?1, 'preexisting', 'scan.pdf', 'application/pdf', x'0102', 'sum', 7, 'électricité', 'invoice', ?2, '{}', x'03')",
+        )
+        .bind(&id)
+        .bind(HOUSING.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO document_embeddings (document_id, chunk, start, \"end\", model, vector)
+             VALUES (?1, 0, 0, 11, 'model', x'04')",
+        )
+        .bind(&id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let storage = SqliteStorage::new(pool.clone());
+
+        migrator.migrations = full;
+        migrator.run(&pool).await.unwrap();
+
+        let columns: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('documents') ORDER BY cid")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            columns[columns.len() - 3..],
+            ["transcript", "thumbnail", "content"]
+        );
+        let row = sqlx::query(
+            "SELECT name, original_name, content_type, content, checksum, created_at, transcript, type, folder_id, thumbnail
+             FROM documents WHERE id = ?1",
+        )
+        .bind(&id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row.get::<String, _>("name"), "preexisting");
+        assert_eq!(row.get::<String, _>("original_name"), "scan.pdf");
+        assert_eq!(row.get::<String, _>("content_type"), "application/pdf");
+        assert_eq!(row.get::<Vec<u8>, _>("content"), [1, 2]);
+        assert_eq!(row.get::<String, _>("checksum"), "sum");
+        assert_eq!(row.get::<i64, _>("created_at"), 7);
+        assert_eq!(row.get::<String, _>("transcript"), "électricité");
+        assert_eq!(row.get::<String, _>("type"), "invoice");
+        assert_eq!(row.get::<String, _>("folder_id"), HOUSING.to_string());
+        assert_eq!(row.get::<Vec<u8>, _>("thumbnail"), [3]);
+        let embeddings: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM document_embeddings")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(embeddings, 1);
+        assert_eq!(
+            search_names(
+                &storage,
+                &["electricite"],
+                &SearchFilters::default(),
+                SearchOrder::Relevance
+            )
+            .await,
+            vec!["preexisting"]
+        );
+
+        // The rebuilt table's triggers and foreign keys still apply.
+        sqlx::query("DELETE FROM documents WHERE id = ?1")
+            .bind(&id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (embeddings, indexed): (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM document_embeddings),
+                    (SELECT COUNT(*) FROM documents_fts_rowid_map)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!((embeddings, indexed), (0, 0));
+    }
+
     async fn facet(
         storage: &SqliteStorage,
         terms: &[&str],
