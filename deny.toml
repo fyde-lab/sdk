@@ -1,0 +1,87 @@
+# `cargo deny check` (CI's `deny` job): known vulnerabilities, licenses,
+# banned crates and where crates may come from, for every target the SDK
+# ships to (desktop, Android, iOS).
+
+[graph]
+all-features = true
+
+[advisories]
+# Unmaintained crates are reported for the whole tree, but only fail the
+# check for the crates this workspace depends on directly.
+unmaintained = "workspace"
+# Every entry needs a reason and a way out. Review them whenever the crate
+# that holds them back moves.
+ignore = [
+    # `lopdf` is a dev-dependency that only builds fixture PDFs in tests; it
+    # never parses a PDF (`hayro` does). Out: bump `lopdf` past 0.39.
+    { id = "RUSTSEC-2026-0187", reason = "dev-only lopdf builds test PDFs, never parses one" },
+    # `zip` 8.x comes from `oar-ocr` (pinned `=0.10.2`, `zip = "8.6"`), which
+    # only reads `.npz` entries with `ZipArchive::by_name` from the OCR model
+    # files `ModelStore::ensure` checked against a pinned SHA-256. It never
+    # calls `extract`/`ZipStreamReader`, and builds `zip` without its `aes` and
+    # legacy decoders. Out: an `oar-ocr` on `zip` 9 (bump `ort` with it).
+    { id = "RUSTSEC-2026-0367", reason = "oar-ocr never extracts; reads SHA-pinned model files only" },
+    { id = "RUSTSEC-2026-0368", reason = "oar-ocr never extracts; reads SHA-pinned model files only" },
+    { id = "RUSTSEC-2026-0369", reason = "oar-ocr never extracts; reads SHA-pinned model files only" },
+    { id = "RUSTSEC-2026-0429", reason = "oar-ocr never extracts; reads SHA-pinned model files only" },
+    { id = "RUSTSEC-2026-0545", reason = "zip is built without its aes feature; SHA-pinned model files only" },
+    { id = "RUSTSEC-2026-0546", reason = "oar-ocr never extracts; reads SHA-pinned model files only" },
+    { id = "RUSTSEC-2026-0547", reason = "zip is built without its legacy decoders; SHA-pinned model files only" },
+    { id = "RUSTSEC-2026-0548", reason = "oar-ocr never uses ZipStreamReader; SHA-pinned model files only" },
+    # `crypto-bigint` 0.5 comes from `elliptic-curve` 0.13 under `opaque-ke` 4,
+    # but `FydeCipherSuite` is Ristretto255 (`curve25519-dalek`), which doesn't
+    # do its arithmetic with `crypto-bigint`. Out: `opaque-ke` on
+    # `elliptic-curve` 0.14 (with `../server`'s, same suite).
+    { id = "RUSTSEC-2026-0387", reason = "FydeCipherSuite is Ristretto255, which doesn't use crypto-bigint" },
+    # Only the AVX-512 backend of `curve25519-dalek` is affected; 4.1.x only
+    # selects it on nightly, and the SDK builds on stable. Out: dalek 5.0.1+.
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend only; curve25519-dalek 4.1 on stable never selects it" },
+]
+
+[licenses]
+# Every license in the tree today. Adding one is a deliberate review: copyleft
+# licenses (LGPL, GPL...) stay out, except as one choice in an `OR`.
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-1-Clause",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MPL-2.0",
+    "NCSA",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+confidence-threshold = 0.9
+
+[licenses.private]
+# This workspace's own crates (`publish = false`) carry no license.
+ignore = true
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+    # `rustls` stays on `ring` (`tools::http::client_builder`, tonic's
+    # `tls-ring`): `aws-lc-rs`'s C build is slow and breaks cross-compiles.
+    # It comes back whenever a dependency enables `rustls`' default features.
+    { crate = "aws-lc-rs", reason = "rustls must use ring: keep rustls' default features off" },
+    { crate = "aws-lc-sys", reason = "rustls must use ring: keep rustls' default features off" },
+    { crate = "aws-lc-fips-sys", reason = "rustls must use ring: keep rustls' default features off" },
+    # TLS is rustls everywhere.
+    { crate = "openssl-sys", reason = "TLS is rustls on ring; no OpenSSL to build or ship per platform" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
