@@ -23,6 +23,12 @@ CREATE TABLE IF NOT EXISTS documents (
     -- JSON-encoded map of a document's unstructured, typed attributes (see
     -- `Metadata::attributes`), since SQLite has no native map type.
     attributes TEXT NOT NULL DEFAULT '{}',
+    -- When it went to the bin, in Unix seconds (from the `DocumentTrashed`
+    -- event's id), or NULL outside it. A document in the bin is left out of
+    -- every listing, search, facet and similarity until it's restored, or
+    -- deleted for good once it has been there longer than the account's
+    -- retention (`bin_retention_days` in `settings`).
+    trashed_at INTEGER,
     -- Plaintext transcript of the document's text, extracted on upload and
     -- decrypted back out of its encrypted metadata on download.
     transcript TEXT NOT NULL DEFAULT '',
@@ -46,3 +52,6 @@ CREATE INDEX IF NOT EXISTS documents_folder_id ON documents (folder_id);
 -- scanning the table.
 CREATE INDEX documents_without_thumbnail ON documents (created_at, id)
 WHERE thumbnail IS NULL;
+
+-- The documents in the bin, without scanning the table.
+CREATE INDEX documents_trashed_at ON documents (trashed_at) WHERE trashed_at IS NOT NULL;
