@@ -19,7 +19,9 @@ mod proto {
 pub(super) use proto::ConsumeSinceResponse as ChangelogEvent;
 
 use proto::changelog_service_client::ChangelogServiceClient as ChangelogClient;
-use proto::{ConsumeSinceRequest, CountSinceRequest, RecordEventRequest};
+use proto::{ConsumeSinceRequest, CountSinceRequest, PruneEntriesRequest, RecordEventRequest};
+
+use super::models::Pruned;
 
 /// A stream of raw changelog events as received from the server, opened by
 /// [`FydeClient::consume_since`].
@@ -46,6 +48,10 @@ pub(super) trait FydeClient: Send + Sync {
     /// [`Self::consume_since`] from the same `id` would replay, as of now.
     /// `None` means "from the beginning of the changelog".
     async fn count_since(&self, id: Option<Uuid>) -> Result<u64>;
+
+    /// Hard-deletes this account's entries among `ids` on the server,
+    /// releasing the size they took.
+    async fn prune_entries(&self, ids: Vec<Uuid>) -> Result<Pruned>;
 }
 
 /// The production [`FydeClient`] implementation, backed by a tonic
@@ -138,6 +144,27 @@ impl FydeClient for GrpcClient {
             .await
             .with_context(|| format!("failed to count changelog events since id {id:?}"))?;
         Ok(response.into_inner().count)
+    }
+
+    async fn prune_entries(&self, ids: Vec<Uuid>) -> Result<Pruned> {
+        let count = ids.len();
+        let request = self
+            .sessions
+            .authenticated_request(PruneEntriesRequest {
+                ids: ids.iter().map(Uuid::to_string).collect(),
+            })
+            .await
+            .context("failed to authenticate the PruneEntries request")?;
+        let response = self
+            .sessions
+            .check_response(self.client().prune_entries(request).await)
+            .await
+            .with_context(|| format!("failed to prune {count} changelog entries"))?
+            .into_inner();
+        Ok(Pruned {
+            count: response.pruned,
+            released_bytes: response.released_bytes,
+        })
     }
 }
 

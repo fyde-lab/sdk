@@ -11,11 +11,28 @@
 //! so the new version refetches everything; a `ScriptUninstalled` deletes
 //! its sessions, cookies and reports too.
 //!
-//! Each event's `previous_id` (the server chains a user's events) must equal
-//! the last event the pass went through, checked before decrypting: otherwise
-//! the pass fails rather than skip past a gap or apply another account's
-//! event. Applied events are recorded by ciphertext digest, so one the server
-//! serves again is skipped. Before a pass's first document event the job calls
+//! Every device is a *writer* (a random id per login, kept in settings) that
+//! numbers the events it publishes 1, 2, 3…, encrypted with each (`Stamp`):
+//! `send` saves the seq before sending, under a lock, so this device's events
+//! reach the server in order and no seq is handed out twice. The consume job
+//! applies a writer's events in increasing seq only: one at or below the last
+//! applied from its writer is a replay (the server serving an event again)
+//! and skipped. Gaps are allowed (a failed send, an entry pruned), so a
+//! dropped event goes unnoticed: the server is trusted to deliver every
+//! event, in order. Another account's event fails to decrypt.
+//!
+//! Compaction: every consumed entry is indexed locally (id, subject, event
+//! type, replay or not), and a job beside the consume job
+//! (`ChangelogClient::compact`, every few hours once caught up) prunes the
+//! dead ones on the server (`PruneEntries`), which releases their size on
+//! the account. `service::plan_compaction` says which are dead: only entries
+//! whose loss no device can notice, however far behind (replays, a deleted
+//! document's entries but its last deletion, a held document's superseded
+//! renames, attribute updates and moves). A document gone from here without
+//! a deletion (a duplicate skipped, one deleted with its folder) gets one
+//! published first. Folders' and installations' entries aren't compacted.
+//!
+//! Before a pass's first document event the job calls
 //! `Indexer::prepare`, so a missing model fails the pass rather than letting
 //! the cursor pass an unindexed document. A failed pass is retried after a
 //! backoff; a cleanly ended stream is reopened after a pause, never at once.
@@ -104,6 +121,9 @@ pub(crate) trait Service: Send + Sync {
     /// installation and all its scraper state for a `ScriptUninstalled`); the
     /// cursor is persisted as each event is processed, so a later call
     /// resumes right after the last event seen.
+    ///
+    /// Also spawns the compaction loop beside it (see the module doc),
+    /// stopped with it.
     ///
     /// Returns as soon as the task is spawned, not when consumption stops.
     /// The spawned task never exits on its own; starting a job ends any job

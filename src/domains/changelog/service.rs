@@ -1,8 +1,8 @@
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 use futures::StreamExt;
-use sha2::{Digest as _, Sha256};
 use tokio::sync::watch;
 use uuid::Uuid;
 
@@ -17,7 +17,7 @@ use crate::{Error, ErrorContext as _, ErrorKind, Result};
 use super::Service;
 use super::crypto;
 use super::grpc_client::{ChangelogEvent as ProtoChangelogEvent, FydeClient};
-use super::models::{Change, ChangelogEvent, SyncProgress};
+use super::models::{Change, ChangelogEvent, EventType, LoggedEntry, Stamp, SyncProgress, Writer};
 use super::storage::CursorStorage;
 
 impl ChangelogEvent {
@@ -33,47 +33,17 @@ impl ChangelogEvent {
             )
         })?;
 
-        let (subject_id, change) = crypto::decrypt_event(secrets, &proto.encrypted_content)
+        let (stamp, subject_id, change) = crypto::decrypt_event(secrets, &proto.encrypted_content)
             .await
             .with_context(|| format!("failed to decrypt changelog event {id}"))?;
 
         Ok(Self {
             id,
+            stamp,
             subject_id,
             change,
         })
     }
-}
-
-/// Checks that `proto` directly follows `offset`, the last event consumed
-/// (`None` before the account's first): the server chains each of a user's
-/// events to that user's previous one through `previous_id` (empty for their
-/// first). Any other `previous_id` means an event is missing in between, or
-/// that this one isn't this account's — applying it, and moving the cursor
-/// past the gap, would lose the missing event for good. Checked before
-/// decrypting, so a foreign event fails as such rather than as undecryptable.
-fn check_follows(proto: &ProtoChangelogEvent, offset: Option<Uuid>) -> Result<()> {
-    let previous_id = if proto.previous_id.is_empty() {
-        None
-    } else {
-        Some(Uuid::parse_str(&proto.previous_id).with_context(|| {
-            format!(
-                "invalid previous id {:?} on changelog event {:?} returned by server",
-                proto.previous_id, proto.id
-            )
-        })?)
-    };
-
-    if previous_id != offset {
-        return Err(ErrorKind::InvalidChangelogEvent(format!(
-            "changelog event {} follows {previous_id:?}, not {offset:?}, the last event \
-             consumed: an event is missing or this one isn't this account's",
-            proto.id
-        ))
-        .into());
-    }
-
-    Ok(())
 }
 
 /// Delay between reachability checks in [`ChangelogClient::consume_once`]
@@ -102,6 +72,131 @@ const CONSUME_RECONNECT_DELAY: std::time::Duration = std::time::Duration::from_s
 /// blocking sync. It's still retried, never skipped: the cursor never moves
 /// past an event that wasn't applied.
 const POISON_PILL_PASSES: u32 = 5;
+
+/// How long after the consume job starts [`ChangelogClient::compact`] first
+/// runs, then how long it waits between runs: compaction only saves space,
+/// so it's never urgent.
+const COMPACTION_FIRST_DELAY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+const COMPACTION_INTERVAL: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
+
+/// The most entries one `PruneEntries` call deletes: the server's limit.
+const PRUNE_BATCH: usize = 1000;
+
+/// What a [`ChangelogClient::compact`] run did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct Compaction {
+    /// `DocumentDeleted` events published for documents gone from this
+    /// device without one (see [`plan_compaction`]).
+    pub(super) deletions_published: usize,
+    /// Entries deleted on the server.
+    pub(super) pruned: u64,
+    /// The size they released on the account.
+    pub(super) released_bytes: u64,
+}
+
+/// Which consumed entries are dead, and which deletions must be published
+/// first: see [`plan_compaction`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(super) struct CompactionPlan {
+    /// Documents to publish a `DocumentDeleted` for.
+    pub(super) deletions: Vec<Uuid>,
+    /// Entries to delete on the server, oldest first.
+    pub(super) prunable: Vec<Uuid>,
+}
+
+/// Plans a compaction from `entries`, the consumed entries in server order
+/// (see [`CursorStorage::list_entries`]), and `cached`, the ids of the
+/// documents among their subjects this device holds, read *after*
+/// `entries`.
+///
+/// Pruning must never change what any device ends up with, however far
+/// behind it is: applying what's left of the log from any cursor has to
+/// reach the same state as applying all of it. Only these entries are dead:
+///
+/// - A replay (an entry skipped as one): applying it changes nothing.
+/// - Every entry about a document whose last entry is a `DocumentDeleted`,
+///   but that one: a device that applied the upload still needs it.
+/// - A `DocumentRenamed` or `DocumentAttributesUpdated` followed by another
+///   of the same type for the same document (each carries the field's
+///   whole value), for a document still held here.
+/// - A `DocumentMoved` followed by another for the same document with no
+///   `FolderDeleted` in between, for a document still held here: a folder
+///   deleted with its contents deletes what's in it *then*, so skipping a
+///   move before one could delete a document on a device behind.
+///
+/// A document this device doesn't hold, but whose last entry isn't a
+/// `DocumentDeleted`, went away without one: a duplicate upload skipped,
+/// or one deleted with its folder. Pruned, its entries could bring it back
+/// on a device behind (or a new one), so nothing about it is pruned yet: a
+/// `DocumentDeleted` is published for it first, and a later run prunes the
+/// rest. Folders' and installations' entries are left alone (but replays).
+///
+/// Reading `cached` after `entries` matters: a document cached in between
+/// is just held, but one deleted in between would otherwise look gone
+/// without a deletion, and only get a needless one.
+pub(super) fn plan_compaction(entries: &[LoggedEntry], cached: &HashSet<Uuid>) -> CompactionPlan {
+    let mut plan = CompactionPlan::default();
+    let mut dead = HashSet::new();
+
+    // Each document's entries, in order, by their position in `entries`.
+    let mut by_document: HashMap<Uuid, Vec<usize>> = HashMap::new();
+    // Positions of every `FolderDeleted`.
+    let mut folder_deletions = Vec::new();
+    for (position, entry) in entries.iter().enumerate() {
+        if entry.replay {
+            dead.insert(entry.id);
+        } else if entry.event_type.is_about_document() {
+            by_document
+                .entry(entry.subject_id)
+                .or_default()
+                .push(position);
+        } else if entry.event_type == EventType::FolderDeleted {
+            folder_deletions.push(position);
+        }
+    }
+
+    let mut documents: Vec<_> = by_document.into_iter().collect();
+    // Deterministic order for the deletions published.
+    documents.sort_by_key(|(_, positions)| positions[0]);
+    for (document, positions) in documents {
+        let (&last, earlier) = positions.split_last().expect("never empty");
+        if entries[last].event_type == EventType::DocumentDeleted {
+            dead.extend(earlier.iter().map(|&position| entries[position].id));
+            continue;
+        }
+        if !cached.contains(&document) {
+            plan.deletions.push(document);
+            continue;
+        }
+        for (index, &position) in positions.iter().enumerate() {
+            let event_type = entries[position].event_type;
+            let next_same = positions[index + 1..]
+                .iter()
+                .copied()
+                .find(|&later| entries[later].event_type == event_type);
+            let Some(next_same) = next_same else {
+                continue;
+            };
+            let superseded = match event_type {
+                EventType::DocumentRenamed | EventType::DocumentAttributesUpdated => true,
+                EventType::DocumentMoved => !folder_deletions
+                    .iter()
+                    .any(|&deletion| position < deletion && deletion < next_same),
+                _ => false,
+            };
+            if superseded {
+                dead.insert(entries[position].id);
+            }
+        }
+    }
+
+    plan.prunable = entries
+        .iter()
+        .map(|entry| entry.id)
+        .filter(|id| dead.contains(id))
+        .collect();
+    plan
+}
 
 /// A client for the fyde server's changelog service. Generic over the
 /// [`DocumentStorage`] implementation used by the consume job to spot
@@ -141,10 +236,19 @@ pub(super) struct ChangelogClient<
     failure_streak: Mutex<Option<(String, u32)>>,
     /// See [`Service::sync_progress`].
     progress: Mutex<SyncProgress>,
+    /// Held by [`Service::send`] from handing out its event's seq until the
+    /// server has answered, so this device's events reach the server in seq
+    /// order: a consumer skips one at or below the last it applied from
+    /// this writer, so one recorded out of order would be lost.
+    send_lock: tokio::sync::Mutex<()>,
 }
 
-impl<D: DocumentStorage, S: ScriptStorage, P: ScraperStateStorage, O: CursorStorage>
-    ChangelogClient<D, S, P, O>
+impl<
+    D: DocumentStorage + 'static,
+    S: ScriptStorage + 'static,
+    P: ScraperStateStorage + 'static,
+    O: CursorStorage + 'static,
+> ChangelogClient<D, S, P, O>
 {
     /// Creates a client for the changelog service over `grpc`, using
     /// `document_storage` to spot documents the consume job already
@@ -184,6 +288,7 @@ impl<D: DocumentStorage, S: ScriptStorage, P: ScraperStateStorage, O: CursorStor
             job: watch::Sender::new(0),
             failure_streak: Mutex::new(None),
             progress: Mutex::new(SyncProgress::default()),
+            send_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -256,21 +361,11 @@ impl<D: DocumentStorage, S: ScriptStorage, P: ScraperStateStorage, O: CursorStor
             .unwrap_or_else(PoisonError::into_inner) = None;
     }
 
-    /// Checks that `proto` follows `offset` (see [`check_follows`]) and
-    /// decrypts it, along with the digest of its ciphertext.
-    async fn decode(
-        &self,
-        proto: ProtoChangelogEvent,
-        offset: Option<Uuid>,
-    ) -> Result<(ChangelogEvent, [u8; 32])> {
-        check_follows(&proto, offset)
-            .with_context(|| format!("changelog event {:?} is out of sequence", proto.id))?;
-        let digest: [u8; 32] = Sha256::digest(&proto.encrypted_content).into();
-        let event = ChangelogEvent::from_proto(proto, &*self.secrets)
+    /// Decrypts `proto`.
+    async fn decode(&self, proto: ProtoChangelogEvent) -> Result<ChangelogEvent> {
+        ChangelogEvent::from_proto(proto, &*self.secrets)
             .await
-            .context("failed to decode changelog event")?;
-
-        Ok((event, digest))
+            .context("failed to decode changelog event")
     }
 
     /// Applies `event` to local storage: caches (and indexes) the document
@@ -543,10 +638,6 @@ impl<D: DocumentStorage, S: ScriptStorage, P: ScraperStateStorage, O: CursorStor
             .await
             .with_context(|| format!("failed to open changelog stream from id {since:?}"))?;
 
-        // The last event this pass went through, starting from the persisted
-        // cursor.
-        let mut offset = since;
-
         // Whether the indexing model is loaded: documents are indexed as
         // they're cached, so none is applied until it is.
         let mut indexing_ready = false;
@@ -554,40 +645,53 @@ impl<D: DocumentStorage, S: ScriptStorage, P: ScraperStateStorage, O: CursorStor
         while let Some(proto_event) = stream.next().await {
             let proto_event = proto_event.context("failed to read next changelog event")?;
             let proto_id = proto_event.id.clone();
-            let (event, digest) = self
-                .decode(proto_event, offset)
+            let event = self
+                .decode(proto_event)
                 .await
                 .map_err(|err| self.event_failed(&proto_id, err))?;
+            let Stamp { writer_id, seq } = event.stamp;
+            let logged = LoggedEntry {
+                id: event.id,
+                subject_id: event.subject_id,
+                event_type: event.event_type(),
+                replay: false,
+            };
 
             // The server can't forge or re-encrypt an event, but it can serve
             // an old one again under a new id, e.g. to roll an installed
-            // script or a document's metadata back: an event this database
-            // already applied is skipped, byte-identical ciphertext being
-            // how a replay is told apart from a genuine new event.
-            if self
+            // script or a document's metadata back: a writer's events are
+            // applied in increasing seq only, so one at or below the last
+            // applied from its writer is skipped. A gap is fine (a send that
+            // failed, an entry pruned).
+            let last_seq = self
                 .cursor_storage
-                .is_applied(&digest)
+                .last_seq(writer_id)
                 .await
-                .with_context(|| {
-                    format!(
-                        "failed to check whether changelog event {} was already applied",
-                        event.id
-                    )
-                })?
-            {
+                .with_context(|| format!("failed to read writer {writer_id}'s last applied seq"))?;
+            if last_seq.is_some_and(|last_seq| seq <= last_seq) {
                 tracing::warn!(
                     event_id = %event.id,
                     subject_id = %event.subject_id,
+                    %writer_id,
+                    seq,
                     "skipping changelog event {}: it replays an event already applied",
                     event.id
                 );
+                self.cursor_storage
+                    .mark_replayed(&LoggedEntry {
+                        replay: true,
+                        ..logged
+                    })
+                    .await
+                    .with_context(|| {
+                        format!("failed to record changelog event {} as a replay", event.id)
+                    })?;
                 self.cursor_storage
                     .save_cursor(event.id)
                     .await
                     .with_context(|| format!("failed to persist changelog cursor {}", event.id))?;
                 self.event_applied();
                 self.event_consumed();
-                offset = Some(event.id);
                 continue;
             }
 
@@ -609,7 +713,7 @@ impl<D: DocumentStorage, S: ScriptStorage, P: ScraperStateStorage, O: CursorStor
             self.event_applied();
 
             self.cursor_storage
-                .mark_applied(&digest)
+                .mark_applied(&logged, writer_id, seq)
                 .await
                 .with_context(|| {
                     format!("failed to record changelog event {} as applied", event.id)
@@ -619,12 +723,100 @@ impl<D: DocumentStorage, S: ScriptStorage, P: ScraperStateStorage, O: CursorStor
                 .await
                 .with_context(|| format!("failed to persist changelog cursor {}", event.id))?;
 
-            offset = Some(event.id);
             self.event_consumed();
             callback(event);
         }
 
         Ok(())
+    }
+
+    /// Plans (see [`plan_compaction`]) and carries out one compaction:
+    /// publishes the deletions it calls for, then deletes the dead entries
+    /// on the server, a batch at a time, and forgets them here. Every step
+    /// is idempotent, so a run cut short (or two devices compacting at
+    /// once) is simply finished by the next.
+    pub(super) async fn compact(&self) -> Result<Compaction> {
+        let entries = self
+            .cursor_storage
+            .list_entries()
+            .await
+            .context("failed to list the consumed changelog entries to compact")?;
+        // Read after `entries`: see `plan_compaction`.
+        let documents: Vec<Uuid> = entries
+            .iter()
+            .filter(|entry| !entry.replay && entry.event_type.is_about_document())
+            .map(|entry| entry.subject_id)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let mut cached = HashSet::new();
+        for chunk in documents.chunks(PRUNE_BATCH) {
+            let held = self
+                .document_storage
+                .get_metadatas(chunk)
+                .await
+                .context("failed to look up which documents are held here")?;
+            cached.extend(held.into_iter().map(|metadata| metadata.id));
+        }
+
+        let plan = plan_compaction(&entries, &cached);
+        let mut compaction = Compaction::default();
+
+        for document in &plan.deletions {
+            self.send(*document, &Change::DocumentDeleted)
+                .await
+                .with_context(|| {
+                    format!("failed to publish the deletion of document {document}, gone from here")
+                })?;
+            compaction.deletions_published += 1;
+        }
+
+        for batch in plan.prunable.chunks(PRUNE_BATCH) {
+            let pruned = self
+                .grpc
+                .prune_entries(batch.to_vec())
+                .await
+                .with_context(|| format!("failed to prune {} changelog entries", batch.len()))?;
+            self.cursor_storage
+                .delete_entries(batch)
+                .await
+                .context("failed to forget pruned changelog entries")?;
+            compaction.pruned += pruned.count;
+            compaction.released_bytes += pruned.released_bytes;
+        }
+
+        Ok(compaction)
+    }
+
+    /// The compaction loop spawned beside the consume loop by
+    /// [`Service::start_consume_job`] as job `generation`: runs
+    /// [`Self::compact`] [`COMPACTION_FIRST_DELAY`] after it starts, then
+    /// every [`COMPACTION_INTERVAL`], skipping a run while sync hasn't
+    /// caught up, until [`Self::job`] moves past `generation`. A failed
+    /// run is logged and tried again at the next one.
+    async fn run_compaction_loop(&self, generation: u64) {
+        let mut stop = self.job.subscribe();
+        let mut delay = COMPACTION_FIRST_DELAY;
+
+        while *stop.borrow_and_update() == generation {
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                _ = stop.changed() => continue,
+            }
+            delay = COMPACTION_INTERVAL;
+            if *stop.borrow() != generation || !self.sync_progress().is_caught_up() {
+                continue;
+            }
+            match self.compact().await {
+                Ok(compaction) => tracing::info!(
+                    deletions_published = compaction.deletions_published,
+                    pruned = compaction.pruned,
+                    released_bytes = compaction.released_bytes,
+                    "compacted the changelog"
+                ),
+                Err(err) => tracing::warn!("changelog compaction failed: {err:?}"),
+            }
+        }
     }
 
     /// Moves [`Self::job`] on to a new generation and returns it.
@@ -694,7 +886,28 @@ impl<
 
     async fn send(&self, subject_id: Uuid, change: &Change) -> Result<()> {
         let event_type = change.event_type();
-        let encrypted_content = crypto::encrypt_event(&*self.secrets, subject_id, change)
+        let _sending = self.send_lock.lock().await;
+
+        let writer = match self
+            .cursor_storage
+            .get_writer()
+            .await
+            .context("failed to read this device's changelog writer")?
+        {
+            Some(writer) => writer,
+            // This device's first event since its database was created (or
+            // wiped at logout).
+            None => Writer {
+                id: Uuid::now_v7(),
+                last_seq: 0,
+            },
+        };
+        let stamp = Stamp {
+            writer_id: writer.id,
+            seq: writer.last_seq + 1,
+        };
+
+        let encrypted_content = crypto::encrypt_event(&*self.secrets, stamp, subject_id, change)
             .await
             .context("failed to encrypt changelog event")?;
         if encrypted_content.len() > super::MAX_EVENT_BYTES {
@@ -705,6 +918,17 @@ impl<
             }
             .into());
         }
+
+        // Saved before sending, so a seq is never handed out twice, even if
+        // this send fails after the server recorded it: its seq is then
+        // only a gap.
+        self.cursor_storage
+            .save_writer(Writer {
+                id: writer.id,
+                last_seq: stamp.seq,
+            })
+            .await
+            .context("failed to save this device's changelog writer")?;
 
         self.grpc
             .record_event(encrypted_content)
@@ -723,6 +947,8 @@ impl<
         let generation = self.next_job();
         *self.progress() = SyncProgress::default();
 
+        let compacting = self.clone();
+        tokio::spawn(async move { compacting.run_compaction_loop(generation).await });
         tokio::spawn(async move { self.run_consume_loop(generation, &mut *callback).await });
 
         Ok(())
@@ -748,7 +974,7 @@ mod tests {
     use std::sync::Mutex;
 
     use super::super::grpc_client::MockFydeClient;
-    use super::super::models::EventType;
+    use super::super::models::Pruned;
     use super::super::storage::MockCursorStorage;
     use super::*;
     use crate::domains::documents::{
@@ -822,10 +1048,27 @@ mod tests {
         )
     }
 
-    /// A proto event carrying `change` to `subject_id`, encrypted.
+    /// A proto event carrying `change` to `subject_id`, encrypted, as the
+    /// first event of a writer of its own.
     fn change_proto_event(id: Uuid, subject_id: Uuid, change: &Change) -> ProtoChangelogEvent {
+        let stamp = Stamp {
+            writer_id: Uuid::now_v7(),
+            seq: 1,
+        };
+        stamped_proto_event(id, stamp, subject_id, change)
+    }
+
+    /// A proto event carrying `change` to `subject_id`, encrypted, as
+    /// `stamp` says.
+    fn stamped_proto_event(
+        id: Uuid,
+        stamp: Stamp,
+        subject_id: Uuid,
+        change: &Change,
+    ) -> ProtoChangelogEvent {
         let encrypted_content = futures::executor::block_on(crypto::encrypt_event(
             &*fake_secrets(),
+            stamp,
             subject_id,
             change,
         ))
@@ -833,7 +1076,6 @@ mod tests {
         ProtoChangelogEvent {
             id: id.to_string(),
             encrypted_content,
-            previous_id: String::new(),
         }
     }
 
@@ -871,13 +1113,13 @@ mod tests {
 
         let mut cursor_storage = MockCursorStorage::new();
         cursor_storage
-            .expect_is_applied()
+            .expect_last_seq()
             .times(1)
-            .returning(|_| Ok(false));
+            .returning(|_| Ok(None));
         cursor_storage
             .expect_mark_applied()
             .times(1)
-            .returning(|_| Ok(()));
+            .returning(|_, _, _| Ok(()));
         cursor_storage
             .expect_get_cursor()
             .returning(|| Ok(Uuid::nil()));
@@ -912,11 +1154,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn consume_records_each_applied_event_by_the_digest_of_its_ciphertext() {
+    async fn consume_records_each_applied_event_under_its_writer_and_seq() {
         let document_id = Uuid::now_v7();
         let event_id = Uuid::now_v7();
-        let proto = proto_event(event_id, document_id);
-        let expected: [u8; 32] = Sha256::digest(&proto.encrypted_content).into();
+        let writer_id = Uuid::now_v7();
+        let proto = stamped_proto_event(
+            event_id,
+            Stamp { writer_id, seq: 3 },
+            document_id,
+            &renaming(),
+        );
 
         let mut mock_grpc = counting_grpc();
         mock_grpc
@@ -925,25 +1172,35 @@ mod tests {
 
         let mut document_storage = MockStorage::new();
         document_storage
-            .expect_find_document_by_checksum()
-            .returning(|_| Ok(None));
+            .expect_get_metadata()
+            .returning(|id| Ok(Some(FakeMetadata::new().with_id(id).build())));
         let mut indexer = ready_indexer();
-        indexer.expect_save_document().returning(|_| Ok(()));
+        indexer.expect_update_metadata().returning(|_, _| Ok(()));
 
         let mut cursor_storage = MockCursorStorage::new();
         cursor_storage
             .expect_get_cursor()
             .returning(|| Ok(Uuid::nil()));
         cursor_storage
-            .expect_is_applied()
-            .withf(move |digest| *digest == expected)
+            .expect_last_seq()
+            .withf(move |writer| *writer == writer_id)
             .times(1)
-            .returning(|_| Ok(false));
+            .returning(|_| Ok(Some(2)));
         cursor_storage
             .expect_mark_applied()
-            .withf(move |digest| *digest == expected)
+            .withf(move |entry, writer, seq| {
+                *entry
+                    == LoggedEntry {
+                        id: event_id,
+                        subject_id: document_id,
+                        event_type: EventType::DocumentRenamed,
+                        replay: false,
+                    }
+                    && *writer == writer_id
+                    && *seq == 3
+            })
             .times(1)
-            .returning(|_| Ok(()));
+            .returning(|_, _, _| Ok(()));
         cursor_storage.expect_save_cursor().returning(|_| Ok(()));
 
         let client = ChangelogClient::new(
@@ -959,6 +1216,64 @@ mod tests {
         );
 
         client.consume_once(&mut |_| {}).await.unwrap();
+    }
+
+    /// Seqs may skip (a send that failed, an entry pruned): only going back
+    /// is a replay.
+    #[tokio::test]
+    async fn consume_applies_an_event_after_a_gap_in_its_writers_seqs() {
+        let writer_id = Uuid::now_v7();
+        let event_id = Uuid::now_v7();
+        let proto = stamped_proto_event(
+            event_id,
+            Stamp { writer_id, seq: 9 },
+            Uuid::now_v7(),
+            &renaming(),
+        );
+
+        let mut mock_grpc = counting_grpc();
+        mock_grpc
+            .expect_consume_since()
+            .returning(move |_| Ok(futures::stream::iter(vec![Ok(proto.clone())]).boxed()));
+        let mut document_storage = MockStorage::new();
+        document_storage
+            .expect_get_metadata()
+            .returning(|id| Ok(Some(FakeMetadata::new().with_id(id).build())));
+        let mut indexer = ready_indexer();
+        indexer
+            .expect_update_metadata()
+            .times(1)
+            .returning(|_, _| Ok(()));
+        let mut cursor_storage = MockCursorStorage::new();
+        cursor_storage
+            .expect_get_cursor()
+            .returning(|| Ok(Uuid::nil()));
+        cursor_storage.expect_last_seq().returning(|_| Ok(Some(4)));
+        cursor_storage
+            .expect_mark_applied()
+            .withf(|_, _, seq| *seq == 9)
+            .times(1)
+            .returning(|_, _, _| Ok(()));
+        cursor_storage.expect_save_cursor().returning(|_| Ok(()));
+        let client = ChangelogClient::new(
+            mock_grpc,
+            document_storage,
+            Arc::new(indexer),
+            MockScriptStorage::new(),
+            MockStateStorage::new(),
+            Arc::new(MockApplier::new()),
+            cursor_storage,
+            reachable_server_state(),
+            fake_secrets(),
+        );
+
+        let mut consumed = Vec::new();
+        client
+            .consume_once(&mut |event| consumed.push(event.id()))
+            .await
+            .unwrap();
+
+        assert_eq!(consumed, vec![event_id]);
     }
 
     /// The embeddings an upload left in the cache are stored with the
@@ -1042,14 +1357,14 @@ mod tests {
             .expect_get_cursor()
             .returning(|| Ok(Uuid::nil()));
         cursor_storage
-            .expect_is_applied()
+            .expect_last_seq()
             .times(2)
-            .returning(|_| Ok(false));
+            .returning(|_| Ok(None));
         cursor_storage
             .expect_mark_applied()
             .times(1)
             .in_sequence(&mut sequence)
-            .returning(|_| Ok(()));
+            .returning(|_, _, _| Ok(()));
         cursor_storage
             .expect_save_cursor()
             .withf(move |id| *id == event_id)
@@ -1097,10 +1412,24 @@ mod tests {
         cursor_storage
             .expect_get_cursor()
             .returning(|| Ok(Uuid::nil()));
+        // The event is its writer's first: at or below what was applied.
         cursor_storage
-            .expect_is_applied()
+            .expect_last_seq()
             .times(1)
-            .returning(|_| Ok(true));
+            .returning(|_| Ok(Some(1)));
+        cursor_storage
+            .expect_mark_replayed()
+            .withf(move |entry| {
+                *entry
+                    == LoggedEntry {
+                        id: event_id,
+                        subject_id: document_id,
+                        event_type: EventType::DocumentUploaded,
+                        replay: true,
+                    }
+            })
+            .times(1)
+            .returning(|_| Ok(()));
         cursor_storage
             .expect_save_cursor()
             .withf(move |id| *id == event_id)
@@ -1152,13 +1481,13 @@ mod tests {
 
         let mut cursor_storage = MockCursorStorage::new();
         cursor_storage
-            .expect_is_applied()
+            .expect_last_seq()
             .times(1)
-            .returning(|_| Ok(false));
+            .returning(|_| Ok(None));
         cursor_storage
             .expect_mark_applied()
             .times(1)
-            .returning(|_| Ok(()));
+            .returning(|_, _, _| Ok(()));
         cursor_storage
             .expect_get_cursor()
             .returning(|| Ok(Uuid::nil()));
@@ -1219,13 +1548,15 @@ mod tests {
 
         let mut cursor_storage = MockCursorStorage::new();
         cursor_storage
-            .expect_is_applied()
+            .expect_last_seq()
             .times(1)
-            .returning(|_| Ok(false));
+            .returning(|_| Ok(None));
         cursor_storage
             .expect_get_cursor()
             .returning(|| Ok(Uuid::nil()));
-        cursor_storage.expect_mark_applied().returning(|_| Ok(()));
+        cursor_storage
+            .expect_mark_applied()
+            .returning(|_, _, _| Ok(()));
         cursor_storage.expect_save_cursor().returning(|_| Ok(()));
 
         let reachability_checks = Arc::new(AtomicU32::new(0));
@@ -1278,13 +1609,13 @@ mod tests {
     fn cursor_storage_consuming(event_id: Uuid) -> MockCursorStorage {
         let mut cursor_storage = MockCursorStorage::new();
         cursor_storage
-            .expect_is_applied()
+            .expect_last_seq()
             .times(1)
-            .returning(|_| Ok(false));
+            .returning(|_| Ok(None));
         cursor_storage
             .expect_mark_applied()
             .times(1)
-            .returning(|_| Ok(()));
+            .returning(|_, _, _| Ok(()));
         cursor_storage
             .expect_get_cursor()
             .returning(|| Ok(Uuid::nil()));
@@ -1737,13 +2068,13 @@ mod tests {
 
         let mut cursor_storage = MockCursorStorage::new();
         cursor_storage
-            .expect_is_applied()
+            .expect_last_seq()
             .times(1)
-            .returning(|_| Ok(false));
+            .returning(|_| Ok(None));
         cursor_storage
             .expect_mark_applied()
             .times(1)
-            .returning(|_| Ok(()));
+            .returning(|_, _, _| Ok(()));
         cursor_storage
             .expect_get_cursor()
             .returning(|| Ok(Uuid::nil()));
@@ -1878,7 +2209,7 @@ mod tests {
         // No `expect_mark_applied()`/`expect_save_cursor()`: the cursor
         // stays before the event, so the next pass retries it.
         let mut cursor_storage = MockCursorStorage::new();
-        cursor_storage.expect_is_applied().returning(|_| Ok(false));
+        cursor_storage.expect_last_seq().returning(|_| Ok(None));
         cursor_storage
             .expect_get_cursor()
             .returning(|| Ok(Uuid::nil()));
@@ -2007,10 +2338,7 @@ mod tests {
             .expect_consume_since()
             .withf(move |id| *id == Some(cursor))
             .returning(move |_| {
-                let event = ProtoChangelogEvent {
-                    previous_id: cursor.to_string(),
-                    ..proto_event(event_id, document_id)
-                };
+                let event = proto_event(event_id, document_id);
                 Ok(futures::stream::iter(vec![Ok(event)]).boxed())
             });
 
@@ -2023,13 +2351,13 @@ mod tests {
 
         let mut cursor_storage = MockCursorStorage::new();
         cursor_storage
-            .expect_is_applied()
+            .expect_last_seq()
             .times(1)
-            .returning(|_| Ok(false));
+            .returning(|_| Ok(None));
         cursor_storage
             .expect_mark_applied()
             .times(1)
-            .returning(|_| Ok(()));
+            .returning(|_, _, _| Ok(()));
         cursor_storage
             .expect_get_cursor()
             .returning(move || Ok(cursor));
@@ -2083,8 +2411,10 @@ mod tests {
         cursor_storage
             .expect_get_cursor()
             .returning(|| Ok(Uuid::nil()));
-        cursor_storage.expect_is_applied().returning(|_| Ok(false));
-        cursor_storage.expect_mark_applied().returning(|_| Ok(()));
+        cursor_storage.expect_last_seq().returning(|_| Ok(None));
+        cursor_storage
+            .expect_mark_applied()
+            .returning(|_, _, _| Ok(()));
         cursor_storage.expect_save_cursor().returning(|_| Ok(()));
 
         ChangelogClient::new(
@@ -2105,10 +2435,7 @@ mod tests {
         let (first_id, second_id) = (Uuid::now_v7(), Uuid::now_v7());
         vec![
             proto_event(first_id, Uuid::now_v7()),
-            ProtoChangelogEvent {
-                previous_id: first_id.to_string(),
-                ..proto_event(second_id, Uuid::now_v7())
-            },
+            proto_event(second_id, Uuid::now_v7()),
         ]
     }
 
@@ -2212,17 +2539,59 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn consume_applies_events_chained_through_previous_id() {
+    async fn consume_applies_a_writers_events_in_turn() {
+        let writer_id = Uuid::now_v7();
         let (first_id, second_id) = (Uuid::now_v7(), Uuid::now_v7());
-        let first = proto_event(first_id, Uuid::now_v7());
-        let second = ProtoChangelogEvent {
-            previous_id: first_id.to_string(),
-            ..proto_event(second_id, Uuid::now_v7())
-        };
-        // The persisted cursor is only read once per pass (and is mocked to
-        // stay nil), so the second event is checked against the first one's
-        // id, as this pass saw it.
-        let client = client_streaming(vec![first, second]);
+        let first = stamped_proto_event(
+            first_id,
+            Stamp { writer_id, seq: 1 },
+            Uuid::now_v7(),
+            &Change::DocumentDeleted,
+        );
+        let second = stamped_proto_event(
+            second_id,
+            Stamp { writer_id, seq: 2 },
+            Uuid::now_v7(),
+            &Change::DocumentDeleted,
+        );
+        let applied = Arc::new(Mutex::new(None::<u64>));
+
+        let mut mock_grpc = counting_grpc();
+        mock_grpc.expect_consume_since().returning(move |_| {
+            Ok(futures::stream::iter(vec![Ok(first.clone()), Ok(second.clone())]).boxed())
+        });
+        let mut indexer = MockIndexer::new();
+        indexer
+            .expect_delete_document()
+            .times(2)
+            .returning(|_| Ok(()));
+        let mut cursor_storage = MockCursorStorage::new();
+        cursor_storage
+            .expect_get_cursor()
+            .returning(|| Ok(Uuid::nil()));
+        let reading = applied.clone();
+        cursor_storage
+            .expect_last_seq()
+            .returning(move |_| Ok(*reading.lock().unwrap()));
+        let writing = applied.clone();
+        cursor_storage
+            .expect_mark_applied()
+            .returning(move |_, _, seq| {
+                *writing.lock().unwrap() = Some(seq);
+                Ok(())
+            });
+        cursor_storage.expect_save_cursor().returning(|_| Ok(()));
+        let client = ChangelogClient::new(
+            mock_grpc,
+            MockStorage::new(),
+            Arc::new(indexer),
+            MockScriptStorage::new(),
+            MockStateStorage::new(),
+            Arc::new(MockApplier::new()),
+            cursor_storage,
+            reachable_server_state(),
+            fake_secrets(),
+        );
 
         let mut consumed = Vec::new();
         client
@@ -2231,42 +2600,25 @@ mod tests {
             .unwrap();
 
         assert_eq!(consumed, vec![first_id, second_id]);
+        assert_eq!(*applied.lock().unwrap(), Some(2));
     }
 
     #[tokio::test]
-    async fn consume_rejects_an_event_that_does_not_follow_the_last_one_before_decrypting_it() {
-        let first_id = Uuid::now_v7();
-        let first = proto_event(first_id, Uuid::now_v7());
-        // Chained to an event this pass never saw, and not decryptable here
-        // either: the gap is what gets reported.
-        let gap = ProtoChangelogEvent {
+    async fn consume_fails_on_an_event_it_cannot_decrypt() {
+        let undecryptable = ProtoChangelogEvent {
             id: Uuid::now_v7().to_string(),
             encrypted_content: vec![0; 128],
-            previous_id: Uuid::now_v7().to_string(),
         };
-        let client = client_streaming(vec![first, gap]);
+        let client = client_streaming(vec![undecryptable]);
 
-        let mut consumed = Vec::new();
+        let mut consumed = 0;
         let err = client
-            .consume_once(&mut |event| consumed.push(event.id()))
+            .consume_once(&mut |_| consumed += 1)
             .await
             .unwrap_err();
 
-        assert_eq!(err.code(), crate::ErrorCode::InvalidChangelogEvent);
-        assert_eq!(consumed, vec![first_id]);
-    }
-
-    #[tokio::test]
-    async fn consume_rejects_a_first_event_chained_to_another_one() {
-        let event = ProtoChangelogEvent {
-            previous_id: Uuid::now_v7().to_string(),
-            ..proto_event(Uuid::now_v7(), Uuid::now_v7())
-        };
-        let client = client_streaming(vec![event]);
-
-        let err = client.consume_once(&mut |_| {}).await.unwrap_err();
-
-        assert_eq!(err.code(), crate::ErrorCode::InvalidChangelogEvent);
+        assert!(err.has_context(), "missing context: {err}");
+        assert_eq!(consumed, 0);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2640,11 +2992,389 @@ mod tests {
         client.stop_consume_job();
     }
 
+    /// Builds a log of consumed entries, in order, for `plan_compaction`.
+    struct Log(Vec<LoggedEntry>);
+
+    impl Log {
+        fn new() -> Self {
+            Self(Vec::new())
+        }
+
+        /// Appends an entry about `subject_id`, returning its id.
+        fn push(&mut self, subject_id: Uuid, event_type: EventType) -> Uuid {
+            self.push_entry(subject_id, event_type, false)
+        }
+
+        fn push_entry(&mut self, subject_id: Uuid, event_type: EventType, replay: bool) -> Uuid {
+            // Strictly increasing, as the server's ids are.
+            let id = Uuid::from_u128(1_000 + self.0.len() as u128);
+            self.0.push(LoggedEntry {
+                id,
+                subject_id,
+                event_type,
+                replay,
+            });
+            id
+        }
+    }
+
+    fn held(documents: &[Uuid]) -> HashSet<Uuid> {
+        documents.iter().copied().collect()
+    }
+
+    #[test]
+    fn plan_compaction_prunes_everything_about_a_deleted_document_but_its_deletion() {
+        let mut log = Log::new();
+        let document = Uuid::now_v7();
+        let upload = log.push(document, EventType::DocumentUploaded);
+        let rename = log.push(document, EventType::DocumentRenamed);
+        let mov = log.push(document, EventType::DocumentMoved);
+        log.push(document, EventType::DocumentDeleted);
+
+        let plan = plan_compaction(&log.0, &held(&[]));
+
+        assert_eq!(
+            plan,
+            CompactionPlan {
+                deletions: Vec::new(),
+                prunable: vec![upload, rename, mov],
+            }
+        );
+    }
+
+    #[test]
+    fn plan_compaction_keeps_only_the_last_deletion_of_a_document_deleted_twice() {
+        let mut log = Log::new();
+        let document = Uuid::now_v7();
+        let upload = log.push(document, EventType::DocumentUploaded);
+        let first = log.push(document, EventType::DocumentDeleted);
+        log.push(document, EventType::DocumentDeleted);
+
+        let plan = plan_compaction(&log.0, &held(&[]));
+
+        assert_eq!(plan.prunable, vec![upload, first]);
+    }
+
+    #[test]
+    fn plan_compaction_prunes_a_held_documents_superseded_renames_and_attribute_updates() {
+        let mut log = Log::new();
+        let document = Uuid::now_v7();
+        log.push(document, EventType::DocumentUploaded);
+        let first_rename = log.push(document, EventType::DocumentRenamed);
+        let first_attributes = log.push(document, EventType::DocumentAttributesUpdated);
+        log.push(document, EventType::DocumentRenamed);
+        log.push(document, EventType::DocumentAttributesUpdated);
+
+        let plan = plan_compaction(&log.0, &held(&[document]));
+
+        assert_eq!(
+            plan,
+            CompactionPlan {
+                deletions: Vec::new(),
+                prunable: vec![first_rename, first_attributes],
+            }
+        );
+    }
+
+    #[test]
+    fn plan_compaction_keeps_a_held_documents_upload_and_last_change_of_each_kind() {
+        let mut log = Log::new();
+        let document = Uuid::now_v7();
+        log.push(document, EventType::DocumentUploaded);
+        log.push(document, EventType::DocumentRenamed);
+        log.push(document, EventType::DocumentMoved);
+        log.push(document, EventType::DocumentAttributesUpdated);
+
+        assert_eq!(
+            plan_compaction(&log.0, &held(&[document])),
+            CompactionPlan::default()
+        );
+    }
+
+    #[test]
+    fn plan_compaction_prunes_a_superseded_move_only_with_no_folder_deleted_in_between() {
+        let mut log = Log::new();
+        let document = Uuid::now_v7();
+        log.push(document, EventType::DocumentUploaded);
+        let superseded = log.push(document, EventType::DocumentMoved);
+        // A device behind that skipped the next move would have the
+        // document elsewhere when this folder's deletion takes its contents.
+        let kept = log.push(document, EventType::DocumentMoved);
+        log.push(Uuid::now_v7(), EventType::FolderDeleted);
+        log.push(document, EventType::DocumentMoved);
+
+        let plan = plan_compaction(&log.0, &held(&[document]));
+
+        assert_eq!(plan.prunable, vec![superseded]);
+        assert!(!plan.prunable.contains(&kept));
+    }
+
+    #[test]
+    fn plan_compaction_publishes_a_deletion_first_for_a_document_gone_without_one() {
+        let mut log = Log::new();
+        // Skipped as a duplicate upload, or deleted with its folder.
+        let skipped = Uuid::now_v7();
+        log.push(skipped, EventType::DocumentUploaded);
+        log.push(skipped, EventType::DocumentRenamed);
+        log.push(skipped, EventType::DocumentRenamed);
+        let later = Uuid::now_v7();
+        log.push(later, EventType::DocumentUploaded);
+
+        let plan = plan_compaction(&log.0, &held(&[]));
+
+        assert_eq!(
+            plan,
+            CompactionPlan {
+                deletions: vec![skipped, later],
+                prunable: Vec::new(),
+            }
+        );
+    }
+
+    #[test]
+    fn plan_compaction_prunes_replays_and_leaves_folders_and_installations_alone() {
+        let mut log = Log::new();
+        let folder = Uuid::now_v7();
+        let installation = Uuid::now_v7();
+        log.push(folder, EventType::FolderCreated);
+        log.push(folder, EventType::FolderRenamed);
+        log.push(folder, EventType::FolderRenamed);
+        log.push(installation, EventType::ScriptInstalled);
+        log.push(installation, EventType::InstallationCredentialsUpdated);
+        log.push(installation, EventType::InstallationCredentialsUpdated);
+        log.push(installation, EventType::ScriptUninstalled);
+        let replay = log.push_entry(folder, EventType::FolderRenamed, true);
+
+        let plan = plan_compaction(&log.0, &held(&[]));
+
+        assert_eq!(
+            plan,
+            CompactionPlan {
+                deletions: Vec::new(),
+                prunable: vec![replay],
+            }
+        );
+    }
+
+    #[test]
+    fn plan_compaction_ignores_a_replay_when_finding_a_documents_last_entry() {
+        let mut log = Log::new();
+        let document = Uuid::now_v7();
+        log.push(document, EventType::DocumentUploaded);
+        log.push(document, EventType::DocumentDeleted);
+        // The server serving the upload again: skipped, so the document stays
+        // deleted.
+        let replay = log.push_entry(document, EventType::DocumentUploaded, true);
+
+        let plan = plan_compaction(&log.0, &held(&[]));
+
+        assert_eq!(plan.deletions, Vec::<Uuid>::new());
+        assert_eq!(plan.prunable.len(), 2);
+        assert!(plan.prunable.contains(&replay));
+    }
+
+    /// A client compacting `entries`, holding the documents `cached`.
+    fn compacting_client(
+        entries: Vec<LoggedEntry>,
+        cached: Vec<Uuid>,
+        grpc: MockFydeClient,
+        mut cursor_storage: MockCursorStorage,
+    ) -> ChangelogClient<MockStorage, MockScriptStorage, MockStateStorage, MockCursorStorage> {
+        cursor_storage
+            .expect_list_entries()
+            .times(1)
+            .return_once(move || Ok(entries));
+        let mut document_storage = MockStorage::new();
+        document_storage
+            .expect_get_metadatas()
+            .returning(move |ids| {
+                Ok(ids
+                    .iter()
+                    .filter(|id| cached.contains(id))
+                    .map(|id| FakeMetadata::new().with_id(*id).build())
+                    .collect())
+            });
+        ChangelogClient::new(
+            grpc,
+            document_storage,
+            idle_indexer(),
+            MockScriptStorage::new(),
+            MockStateStorage::new(),
+            Arc::new(MockApplier::new()),
+            cursor_storage,
+            reachable_server_state(),
+            fake_secrets(),
+        )
+    }
+
     #[tokio::test]
-    async fn send_encrypts_the_event_before_it_reaches_the_transport_layer() {
+    async fn compact_prunes_dead_entries_on_the_server_then_forgets_them() {
+        let mut log = Log::new();
+        let deleted = Uuid::now_v7();
+        let upload = log.push(deleted, EventType::DocumentUploaded);
+        log.push(deleted, EventType::DocumentDeleted);
+        let kept = Uuid::now_v7();
+        log.push(kept, EventType::DocumentUploaded);
+
+        let mut sequence = mockall::Sequence::new();
+        let mut grpc = counting_grpc();
+        grpc.expect_prune_entries()
+            .with(mockall::predicate::eq(vec![upload]))
+            .times(1)
+            .in_sequence(&mut sequence)
+            .returning(|_| {
+                Ok(Pruned {
+                    count: 1,
+                    released_bytes: 512,
+                })
+            });
+        let mut cursor_storage = MockCursorStorage::new();
+        cursor_storage
+            .expect_delete_entries()
+            .withf(move |ids| ids == [upload])
+            .times(1)
+            .in_sequence(&mut sequence)
+            .returning(|_| Ok(()));
+        let client = compacting_client(log.0, vec![kept], grpc, cursor_storage);
+
+        let compaction = client.compact().await.unwrap();
+
+        assert_eq!(
+            compaction,
+            Compaction {
+                deletions_published: 0,
+                pruned: 1,
+                released_bytes: 512,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn compact_publishes_a_deletion_for_a_document_gone_without_one_and_prunes_nothing_else()
+    {
+        let mut log = Log::new();
+        let skipped = Uuid::now_v7();
+        log.push(skipped, EventType::DocumentUploaded);
+
+        let mut grpc = counting_grpc();
+        grpc.expect_record_event()
+            .withf(move |encrypted_content| {
+                let (_, subject_id, change) = futures::executor::block_on(crypto::decrypt_event(
+                    &*fake_secrets(),
+                    encrypted_content,
+                ))
+                .unwrap();
+                subject_id == skipped && change == Change::DocumentDeleted
+            })
+            .times(1)
+            .returning(|_| Ok(Uuid::now_v7()));
+        // No `expect_prune_entries()`: nothing is dead yet.
+        let mut cursor_storage = MockCursorStorage::new();
+        cursor_storage.expect_get_writer().returning(|| Ok(None));
+        cursor_storage.expect_save_writer().returning(|_| Ok(()));
+        let client = compacting_client(log.0, Vec::new(), grpc, cursor_storage);
+
+        let compaction = client.compact().await.unwrap();
+
+        assert_eq!(compaction.deletions_published, 1);
+        assert_eq!(compaction.pruned, 0);
+    }
+
+    #[tokio::test]
+    async fn compact_prunes_in_batches_the_server_accepts() {
+        let mut log = Log::new();
+        for _ in 0..PRUNE_BATCH + 1 {
+            log.push_entry(Uuid::now_v7(), EventType::FolderRenamed, true);
+        }
+
+        let batches = Arc::new(Mutex::new(Vec::new()));
+        let recording = batches.clone();
+        let mut grpc = counting_grpc();
+        grpc.expect_prune_entries().times(2).returning(move |ids| {
+            recording.lock().unwrap().push(ids.len());
+            Ok(Pruned {
+                count: ids.len() as u64,
+                released_bytes: 0,
+            })
+        });
+        let mut cursor_storage = MockCursorStorage::new();
+        cursor_storage
+            .expect_delete_entries()
+            .times(2)
+            .returning(|_| Ok(()));
+        let client = compacting_client(log.0, Vec::new(), grpc, cursor_storage);
+
+        let compaction = client.compact().await.unwrap();
+
+        assert_eq!(*batches.lock().unwrap(), vec![PRUNE_BATCH, 1]);
+        assert_eq!(compaction.pruned, PRUNE_BATCH as u64 + 1);
+    }
+
+    #[tokio::test]
+    async fn compact_forgets_nothing_when_the_server_fails_to_prune() {
+        let mut log = Log::new();
+        log.push_entry(Uuid::now_v7(), EventType::FolderRenamed, true);
+
+        let mut grpc = counting_grpc();
+        grpc.expect_prune_entries()
+            .times(1)
+            .returning(|_| Err(ErrorKind::InvalidResponse("down".into()).into()));
+        // No `expect_delete_entries()`: the entries stay to prune next time.
+        let client = compacting_client(log.0, Vec::new(), grpc, MockCursorStorage::new());
+
+        let err = client.compact().await.unwrap_err();
+
+        assert!(err.has_context(), "missing context: {err}");
+    }
+
+    /// A client sending through `grpc`, with `cursor_storage` holding its
+    /// writer.
+    fn sending_client(
+        grpc: MockFydeClient,
+        cursor_storage: MockCursorStorage,
+    ) -> ChangelogClient<MockStorage, MockScriptStorage, MockStateStorage, MockCursorStorage> {
+        ChangelogClient::new(
+            grpc,
+            MockStorage::new(),
+            idle_indexer(),
+            MockScriptStorage::new(),
+            MockStateStorage::new(),
+            Arc::new(MockApplier::new()),
+            cursor_storage,
+            reachable_server_state(),
+            fake_secrets(),
+        )
+    }
+
+    #[tokio::test]
+    async fn send_encrypts_the_event_stamped_with_this_writers_next_seq() {
         let document_id = Uuid::now_v7();
+        let writer_id = Uuid::now_v7();
         let metadata = FakeMetadata::new().build();
 
+        let mut sequence = mockall::Sequence::new();
+        let mut cursor_storage = MockCursorStorage::new();
+        cursor_storage
+            .expect_get_writer()
+            .times(1)
+            .in_sequence(&mut sequence)
+            .returning(move || {
+                Ok(Some(Writer {
+                    id: writer_id,
+                    last_seq: 4,
+                }))
+            });
+        // Saved before the event is sent, so its seq is never handed out
+        // again.
+        cursor_storage
+            .expect_save_writer()
+            .with(mockall::predicate::eq(Writer {
+                id: writer_id,
+                last_seq: 5,
+            }))
+            .times(1)
+            .in_sequence(&mut sequence)
+            .returning(|_| Ok(()));
         let mut mock_grpc = counting_grpc();
         let expected_metadata = metadata.clone();
         mock_grpc
@@ -2657,6 +3387,7 @@ mod tests {
                 .unwrap();
                 decrypted
                     == (
+                        Stamp { writer_id, seq: 5 },
                         document_id,
                         Change::DocumentUploaded {
                             content: b"body".to_vec(),
@@ -2664,21 +3395,11 @@ mod tests {
                         },
                     )
             })
+            .times(1)
+            .in_sequence(&mut sequence)
             .returning(|_| Ok(Uuid::now_v7()));
 
-        let client = ChangelogClient::new(
-            mock_grpc,
-            MockStorage::new(),
-            idle_indexer(),
-            MockScriptStorage::new(),
-            MockStateStorage::new(),
-            Arc::new(MockApplier::new()),
-            MockCursorStorage::new(),
-            reachable_server_state(),
-            fake_secrets(),
-        );
-
-        client
+        sending_client(mock_grpc, cursor_storage)
             .send(
                 document_id,
                 &Change::DocumentUploaded {
@@ -2691,20 +3412,92 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn send_refuses_an_event_larger_than_the_server_accepts() {
-        // No `expect_record_event()`: the mock panics if it reaches the
-        // transport layer.
-        let client = ChangelogClient::new(
-            counting_grpc(),
-            MockStorage::new(),
-            idle_indexer(),
-            MockScriptStorage::new(),
-            MockStateStorage::new(),
-            Arc::new(MockApplier::new()),
-            MockCursorStorage::new(),
-            reachable_server_state(),
-            fake_secrets(),
+    async fn send_starts_a_new_writer_at_seq_one_on_a_device_that_never_sent() {
+        let saved = Arc::new(Mutex::new(None::<Writer>));
+
+        let mut cursor_storage = MockCursorStorage::new();
+        cursor_storage.expect_get_writer().returning(|| Ok(None));
+        let saving = saved.clone();
+        cursor_storage
+            .expect_save_writer()
+            .returning(move |writer| {
+                *saving.lock().unwrap() = Some(writer);
+                Ok(())
+            });
+        let sent = Arc::new(Mutex::new(None::<Stamp>));
+        let sending = sent.clone();
+        let mut mock_grpc = counting_grpc();
+        mock_grpc
+            .expect_record_event()
+            .returning(move |encrypted_content| {
+                let (stamp, _, _) = futures::executor::block_on(crypto::decrypt_event(
+                    &*fake_secrets(),
+                    &encrypted_content,
+                ))
+                .unwrap();
+                *sending.lock().unwrap() = Some(stamp);
+                Ok(Uuid::now_v7())
+            });
+
+        sending_client(mock_grpc, cursor_storage)
+            .send(Uuid::now_v7(), &Change::DocumentDeleted)
+            .await
+            .unwrap();
+
+        let writer = saved.lock().unwrap().unwrap();
+        assert_eq!(writer.last_seq, 1);
+        assert_eq!(
+            *sent.lock().unwrap(),
+            Some(Stamp {
+                writer_id: writer.id,
+                seq: 1
+            })
         );
+    }
+
+    /// A send that fails after the seq was saved leaves it as a gap: the
+    /// next event gets the following one, never the same.
+    #[tokio::test]
+    async fn send_never_hands_out_a_seq_again_after_a_failed_send() {
+        let writer = Arc::new(Mutex::new(Writer {
+            id: Uuid::now_v7(),
+            last_seq: 1,
+        }));
+        let mut cursor_storage = MockCursorStorage::new();
+        let reading = writer.clone();
+        cursor_storage
+            .expect_get_writer()
+            .returning(move || Ok(Some(*reading.lock().unwrap())));
+        let saving = writer.clone();
+        cursor_storage.expect_save_writer().returning(move |saved| {
+            *saving.lock().unwrap() = saved;
+            Ok(())
+        });
+        let mut attempts = 0;
+        let mut mock_grpc = counting_grpc();
+        mock_grpc.expect_record_event().returning(move |_| {
+            attempts += 1;
+            if attempts == 1 {
+                Err(ErrorKind::InvalidResponse("down".into()).into())
+            } else {
+                Ok(Uuid::now_v7())
+            }
+        });
+        let client = sending_client(mock_grpc, cursor_storage);
+
+        assert!(client.send(Uuid::now_v7(), &renaming()).await.is_err());
+        client.send(Uuid::now_v7(), &renaming()).await.unwrap();
+
+        assert_eq!(writer.lock().unwrap().last_seq, 3);
+    }
+
+    #[tokio::test]
+    async fn send_refuses_an_event_larger_than_the_server_accepts() {
+        // No `expect_record_event()` nor `expect_save_writer()`: the mocks
+        // panic if it reaches the transport layer, or uses up a seq.
+        let mut cursor_storage = MockCursorStorage::new();
+        cursor_storage.expect_get_writer().returning(|| Ok(None));
+        let client = sending_client(counting_grpc(), cursor_storage);
 
         let err = client
             .send(
@@ -2746,7 +3539,7 @@ mod tests {
         cursor_storage
             .expect_get_cursor()
             .returning(|| Ok(Uuid::nil()));
-        cursor_storage.expect_is_applied().returning(|_| Ok(false));
+        cursor_storage.expect_last_seq().returning(|_| Ok(None));
 
         ChangelogClient::new(
             mock_grpc,
@@ -2765,10 +3558,7 @@ mod tests {
     async fn consume_prepares_the_indexing_model_once_per_pass_before_the_first_document() {
         let (first_id, second_id) = (Uuid::now_v7(), Uuid::now_v7());
         let first = change_proto_event(first_id, Uuid::now_v7(), &renaming());
-        let second = ProtoChangelogEvent {
-            previous_id: first_id.to_string(),
-            ..proto_event(second_id, Uuid::now_v7())
-        };
+        let second = proto_event(second_id, Uuid::now_v7());
 
         let mut sequence = mockall::Sequence::new();
         let mut indexer = MockIndexer::new();
@@ -2803,11 +3593,11 @@ mod tests {
         cursor_storage
             .expect_get_cursor()
             .returning(|| Ok(Uuid::nil()));
-        cursor_storage.expect_is_applied().returning(|_| Ok(false));
+        cursor_storage.expect_last_seq().returning(|_| Ok(None));
         cursor_storage
             .expect_mark_applied()
             .times(2)
-            .returning(|_| Ok(()));
+            .returning(|_, _, _| Ok(()));
         cursor_storage
             .expect_save_cursor()
             .times(2)
