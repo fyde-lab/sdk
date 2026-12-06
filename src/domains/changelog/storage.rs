@@ -5,12 +5,15 @@ use uuid::Uuid;
 
 use crate::Result;
 
+use super::models::{LoggedEntry, Writer};
+
 /// Tracks the SDK's progress through the server's changelog (see
 /// [`super::storage_settings::LocalCursorStorage`]): the cursor, so
 /// the consume job ([`super::Service::start_consume_job`]) can resume from
 /// where it left off across restarts instead of requiring the caller to
-/// track an id itself, and the
-/// events already applied, so a replayed one is recognised.
+/// track an id itself; the last seq applied from each writer, so a replayed
+/// event is recognised (see [`super::models::Stamp`]); the index of
+/// consumed entries compaction plans from; and this device's own writer.
 #[cfg_attr(test, automock)]
 #[async_trait]
 pub(crate) trait CursorStorage: Send + Sync {
@@ -24,13 +27,31 @@ pub(crate) trait CursorStorage: Send + Sync {
     /// from.
     async fn save_cursor(&self, id: Uuid) -> Result<()>;
 
-    /// Whether an event whose encrypted content hashes to `digest` (SHA-256)
-    /// was already recorded by [`Self::mark_applied`]. The server can't forge
-    /// or re-encrypt an event, but it can serve an old one again under a new
-    /// id, byte for byte: that's how a replay is told apart.
-    async fn is_applied(&self, digest: &[u8; 32]) -> Result<bool>;
+    /// The seq of the last event applied from `writer_id` (see
+    /// [`Self::mark_applied`]), or `None` if none was.
+    async fn last_seq(&self, writer_id: Uuid) -> Result<Option<u64>>;
 
-    /// Records that the event whose encrypted content hashes to `digest` was
-    /// applied (see [`Self::is_applied`]).
-    async fn mark_applied(&self, digest: &[u8; 32]) -> Result<()>;
+    /// Records, in one transaction, that `entry` was applied as
+    /// `writer_id`'s event `seq` (which [`Self::last_seq`] then returns)
+    /// and adds it to the index [`Self::list_entries`] reads.
+    async fn mark_applied(&self, entry: &LoggedEntry, writer_id: Uuid, seq: u64) -> Result<()>;
+
+    /// Adds `entry`, skipped as a replay, to the index
+    /// [`Self::list_entries`] reads, leaving its writer's last seq as it is.
+    async fn mark_replayed(&self, entry: &LoggedEntry) -> Result<()>;
+
+    /// Every entry recorded by [`Self::mark_applied`] or
+    /// [`Self::mark_replayed`] and not removed since, in the order the
+    /// server sent them (by id).
+    async fn list_entries(&self) -> Result<Vec<LoggedEntry>>;
+
+    /// Removes the entries `ids` from the index (ignoring unknown ones).
+    async fn delete_entries(&self, ids: &[Uuid]) -> Result<()>;
+
+    /// This device's writer, as [`Self::save_writer`] last saved it, or
+    /// `None` before it ever published an event.
+    async fn get_writer(&self) -> Result<Option<Writer>>;
+
+    /// Persists `writer`.
+    async fn save_writer(&self, writer: Writer) -> Result<()>;
 }

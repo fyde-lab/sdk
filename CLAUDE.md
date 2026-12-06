@@ -164,7 +164,10 @@ methods, used behind `Arc<dyn Service>`), `models.rs`, `service.rs` and adapters
   `upload` refuses as `DuplicateDocument`, before reading it, content already cached here or still
   in flight (under way, or published and not consumed yet: `UploadsInFlight`).
 - **changelog** (crate-private): blind relay of encrypted events. The consume job materializes
-  every other domain's state, checking the `previous_id` chain and recording applied events.
+  every other domain's state, applying each writer's (device's) events in increasing seq
+  only (replays skipped, gaps allowed) and indexing every entry it consumes. A compaction job
+  prunes dead entries on the server (`plan_compaction` holds the rules: never prune what a
+  device behind could still need). Don't widen what's prunable without proving it.
 - **folders**: validated locally, published as events, applied by a deterministic conflict
   resolver.
 - **users**: OPAQUE (`opaque-ke`). Argon2id `finish_*` steps run on `spawn_blocking`. Includes
