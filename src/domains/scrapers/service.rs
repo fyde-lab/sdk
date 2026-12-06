@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::domains::documents::{AttributeModel, ModelHold, Service as DocumentsService};
 use crate::domains::scripts::InstalledScript;
-use crate::{ErrorContext as _, Result};
+use crate::{ErrorContext as _, ErrorKind, Result};
 
 use super::browser::engine::WebviewEngine;
 use super::cookies::{Cookie, Service as CookiesService};
@@ -419,9 +419,9 @@ impl ScrapersClient {
         let slot = tokio::select! {
             biased;
             () = signal.stopped() => return Err(stop::stopped()),
-            slot = self.slots.clone().acquire_owned() => {
-                slot.expect("the scraper run slots are never closed")
-            }
+            slot = self.slots.clone().acquire_owned() => slot
+                .map_err(|_| ErrorKind::Io(std::io::Error::other("the scraper run slots are closed")))
+                .context("failed to wait for a scraper run slot")?,
         };
         let recorder = tracker.recorder();
         let progress = tracker.progress();
