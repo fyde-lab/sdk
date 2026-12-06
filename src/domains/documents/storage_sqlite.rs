@@ -746,7 +746,7 @@ fn metadata_from_row(row: &SqliteRow) -> Result<Metadata> {
 
 /// Orders `documents_fts` matches best first (`bm25` scores lower for a
 /// better match), weighting each column in its declaration order in the
-/// `0023_move_documents_into_folders` migration: a hit in the
+/// `0014_create_documents_fts` migration: a hit in the
 /// name counts the most, one in the (long, noisy) transcript the least.
 const FTS_RANK: &str = "bm25(documents_fts,
     10.0, -- name
@@ -2060,6 +2060,24 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn documents_keeps_its_large_columns_last() {
+        let storage = setup().await;
+
+        let columns: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('documents') ORDER BY cid")
+                .fetch_all(&storage.pool)
+                .await
+                .unwrap();
+
+        // Reading a column declared after a large one walks its overflow
+        // pages: see `0002_create_documents`.
+        assert_eq!(
+            columns[columns.len() - 3..],
+            ["transcript", "thumbnail", "content"]
+        );
+    }
+
+    #[tokio::test]
     async fn search_index_migration_indexes_documents_saved_before_it() {
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
@@ -2074,11 +2092,11 @@ pub(super) mod tests {
             .unwrap();
         migrator.migrations = full[..index_migration].to_vec().into();
         migrator.run(&pool).await.unwrap();
-        // Inserted by hand rather than through `save_document`, which writes
-        // columns later migrations add.
+        // Inserted by hand rather than through `save_document`, which also
+        // writes `document_embeddings`, a table a later migration adds.
         sqlx::query(
-            "INSERT INTO documents (id, name, original_name, content_type, content, created_at, subjects)
-             VALUES (?1, 'preexisting', 'preexisting', 'application/pdf', x'', 1, '[]')",
+            "INSERT INTO documents (id, name, original_name, content_type, content, created_at)
+             VALUES (?1, 'preexisting', 'preexisting', 'application/pdf', x'', 1)",
         )
         .bind(Uuid::now_v7().to_string())
         .execute(&pool)

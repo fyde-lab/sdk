@@ -15,10 +15,6 @@ CREATE VIRTUAL TABLE documents_fts USING fts5(
     original_name,
     transcript,
     type,
-    category,
-    subcategory,
-    subjects,
-    purpose,
     content = '',
     contentless_delete = 1,
     tokenize = 'unicode61 remove_diacritics 2'
@@ -32,30 +28,29 @@ CREATE TABLE documents_fts_rowid_map (
 
 INSERT INTO documents_fts_rowid_map (document_id) SELECT id FROM documents;
 
-INSERT INTO documents_fts (rowid, name, original_name, transcript, type, category, subcategory, subjects, purpose)
-SELECT m.rowid, d.name, d.original_name, d.transcript, d.type, d.category, d.subcategory, d.subjects, d.purpose
+INSERT INTO documents_fts (rowid, name, original_name, transcript, type)
+SELECT m.rowid, d.name, d.original_name, d.transcript, d.type
 FROM documents d
 JOIN documents_fts_rowid_map m ON m.document_id = d.id;
 
 CREATE TRIGGER documents_fts_after_insert AFTER INSERT ON documents BEGIN
     INSERT INTO documents_fts_rowid_map (document_id) VALUES (new.id);
-    INSERT INTO documents_fts (rowid, name, original_name, transcript, type, category, subcategory, subjects, purpose)
+    INSERT INTO documents_fts (rowid, name, original_name, transcript, type)
     VALUES (
         (SELECT rowid FROM documents_fts_rowid_map WHERE document_id = new.id),
-        new.name, new.original_name, new.transcript, new.type, new.category, new.subcategory, new.subjects, new.purpose
+        new.name, new.original_name, new.transcript, new.type
     );
 END;
 
-CREATE TRIGGER documents_fts_after_update AFTER UPDATE ON documents BEGIN
+-- Only on the columns the index holds: storing a thumbnail must not
+-- re-tokenize the document's whole transcript.
+CREATE TRIGGER documents_fts_after_update
+AFTER UPDATE OF name, original_name, transcript, type ON documents BEGIN
     UPDATE documents_fts
     SET name = new.name,
         original_name = new.original_name,
         transcript = new.transcript,
-        type = new.type,
-        category = new.category,
-        subcategory = new.subcategory,
-        subjects = new.subjects,
-        purpose = new.purpose
+        type = new.type
     WHERE rowid = (SELECT rowid FROM documents_fts_rowid_map WHERE document_id = old.id);
 END;
 
