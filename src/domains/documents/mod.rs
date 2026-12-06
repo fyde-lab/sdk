@@ -21,7 +21,7 @@
 //! `list_bin` leaves a document in the bin out (storage's queries filter on
 //! `trashed_at`), and so does the upload's folder guess; the duplicate check
 //! doesn't. The retention is the account's (`BinRetentionChanged`, saved in
-//! `bin_settings`, else [`DEFAULT_BIN_RETENTION_DAYS`]), applying to what's
+//! `settings` as `bin_retention_days`, else [`DEFAULT_BIN_RETENTION_DAYS`]), applying to what's
 //! already in the bin. The purge job (`start_bin_purge_job`) publishes a
 //! `DocumentDeleted` for each document past it, only while sync is caught
 //! up, so a restore or a retention change from another device is applied

@@ -15,8 +15,13 @@ use super::{
     SearchFilters, SearchOrder,
 };
 
+/// The key the bin's retention (in days, as text) is kept under in the
+/// local `settings` table: not under `settings`' public `app.` prefix, so
+/// callers' settings can't reach it.
+const BIN_RETENTION_SETTING: &str = "bin_retention_days";
+
 /// A [`Storage`] backed by the SDK's local SQLite database (the
-/// `documents` table).
+/// `documents` table, and the bin's retention in `settings`).
 pub(crate) struct SqliteStorage {
     pool: SqlitePool,
 }
@@ -585,21 +590,29 @@ impl Storage for SqliteStorage {
     }
 
     async fn bin_retention(&self) -> Result<Option<u16>> {
-        sqlx::query_scalar("SELECT retention_days FROM bin_settings WHERE id = 1")
+        let days: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = ?1")
+            .bind(BIN_RETENTION_SETTING)
             .fetch_optional(&self.pool)
             .await
-            .context("failed to read the bin's retention from local database")
+            .context("failed to read the bin's retention from local settings")?;
+
+        days.map(|days| {
+            days.parse()
+                .with_context(|| format!("invalid bin retention {days:?} in local settings"))
+        })
+        .transpose()
     }
 
     async fn set_bin_retention(&self, days: u16) -> Result<()> {
         sqlx::query(
-            "INSERT INTO bin_settings (id, retention_days) VALUES (1, ?1)
-             ON CONFLICT (id) DO UPDATE SET retention_days = excluded.retention_days",
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
         )
-        .bind(i64::from(days))
+        .bind(BIN_RETENTION_SETTING)
+        .bind(days.to_string())
         .execute(&self.pool)
         .await
-        .context("failed to save the bin's retention to local database")?;
+        .context("failed to save the bin's retention to local settings")?;
 
         Ok(())
     }
@@ -3006,6 +3019,25 @@ pub(super) mod tests {
         storage.set_bin_retention(90).await.unwrap();
 
         assert_eq!(storage.bin_retention().await.unwrap(), Some(90));
+        let stored: String =
+            sqlx::query_scalar("SELECT value FROM settings WHERE key = 'bin_retention_days'")
+                .fetch_one(&storage.pool)
+                .await
+                .unwrap();
+        assert_eq!(stored, "90");
+    }
+
+    #[tokio::test]
+    async fn bin_retention_fails_with_context_on_a_malformed_setting() {
+        let storage = setup().await;
+        sqlx::query("INSERT INTO settings (key, value) VALUES ('bin_retention_days', 'soon')")
+            .execute(&storage.pool)
+            .await
+            .unwrap();
+
+        let err = storage.bin_retention().await.unwrap_err();
+
+        assert!(err.has_context(), "missing context: {err}");
     }
 
     #[tokio::test]
