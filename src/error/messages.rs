@@ -234,6 +234,10 @@ pub(super) fn user_message(code: ErrorCode, language: Language) -> &'static str 
             "This document couldn't be found.",
             "Ce document est introuvable.",
         ),
+        ErrorCode::InvalidBinRetention => (
+            "Documents can stay in the bin from 1 to 365 days.",
+            "Les documents peuvent rester dans la corbeille de 1 à 365 jours.",
+        ),
         ErrorCode::FolderNotFound => (
             "This folder couldn't be found.",
             "Ce dossier est introuvable.",

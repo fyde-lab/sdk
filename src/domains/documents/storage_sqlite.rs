@@ -129,6 +129,7 @@ impl Storage for SqliteStorage {
     async fn list_documents(&self, offset: i64, limit: i64) -> Result<Vec<Metadata>> {
         let rows = sqlx::query(
             "SELECT id, name, original_name, content_type, length(content) AS size, checksum, created_at, transcript, type, folder_id, attributes FROM documents
+             WHERE trashed_at IS NULL
              ORDER BY created_at ASC, id ASC
              LIMIT ?1 OFFSET ?2",
         )
@@ -319,7 +320,8 @@ impl Storage for SqliteStorage {
         let mut rows = sqlx::query(
             "SELECT e.document_id AS id, d.folder_id, e.vector
              FROM document_embeddings e JOIN documents d ON d.id = e.document_id
-             WHERE e.model = ?1 AND d.folder_id IN (SELECT value FROM json_each(?2))",
+             WHERE e.model = ?1 AND d.trashed_at IS NULL
+               AND d.folder_id IN (SELECT value FROM json_each(?2))",
         )
         .bind(model)
         .bind(ids_to_json(folders).context("failed to compare documents by folder")?)
@@ -512,19 +514,92 @@ impl Storage for SqliteStorage {
         Ok(())
     }
 
-    async fn delete_folder_documents(&self, folders: &[Uuid]) -> Result<()> {
-        // Their embeddings cascade, and the `documents_fts` triggers drop
-        // them from the full-text index.
-        sqlx::query("DELETE FROM documents WHERE folder_id IN (SELECT value FROM json_each(?1))")
-            .bind(ids_to_json(folders).context("failed to delete the documents of folders")?)
+    async fn trash_folder_documents(&self, folders: &[Uuid], trashed_at: i64) -> Result<()> {
+        sqlx::query(
+            "UPDATE documents SET trashed_at = ?1
+             WHERE trashed_at IS NULL AND folder_id IN (SELECT value FROM json_each(?2))",
+        )
+        .bind(trashed_at)
+        .bind(ids_to_json(folders).context("failed to put the documents of folders in the bin")?)
+        .execute(&self.pool)
+        .await
+        .with_context(|| {
+            format!(
+                "failed to put the documents of {} folders in the bin",
+                folders.len()
+            )
+        })?;
+
+        Ok(())
+    }
+
+    async fn trash_document(&self, id: Uuid, trashed_at: i64) -> Result<()> {
+        sqlx::query("UPDATE documents SET trashed_at = ?1 WHERE id = ?2 AND trashed_at IS NULL")
+            .bind(trashed_at)
+            .bind(id.to_string())
             .execute(&self.pool)
             .await
-            .with_context(|| {
-                format!(
-                    "failed to delete the documents of {} folders",
-                    folders.len()
-                )
-            })?;
+            .with_context(|| format!("failed to put document {id} in the bin locally"))?;
+
+        Ok(())
+    }
+
+    async fn restore_document(&self, id: Uuid) -> Result<()> {
+        sqlx::query("UPDATE documents SET trashed_at = NULL WHERE id = ?1")
+            .bind(id.to_string())
+            .execute(&self.pool)
+            .await
+            .with_context(|| format!("failed to take document {id} out of the bin locally"))?;
+
+        Ok(())
+    }
+
+    async fn list_trashed(&self) -> Result<Vec<(Metadata, i64)>> {
+        let rows = sqlx::query(
+            "SELECT id, name, original_name, content_type, length(content) AS size, checksum, created_at, transcript, type, folder_id, attributes, trashed_at FROM documents
+             WHERE trashed_at IS NOT NULL
+             ORDER BY trashed_at DESC, id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to list the documents in the bin")?;
+
+        rows.iter()
+            .map(|row| {
+                let metadata = metadata_from_row(row).context("invalid document in the bin")?;
+                Ok((metadata, row.get("trashed_at")))
+            })
+            .collect()
+    }
+
+    async fn trashed_before(&self, cutoff: i64) -> Result<Vec<Uuid>> {
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM documents WHERE trashed_at <= ?1 ORDER BY trashed_at ASC, id ASC",
+        )
+        .bind(cutoff)
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to list the documents in the bin past their time")?;
+
+        ids.into_iter().map(id_from_column).collect()
+    }
+
+    async fn bin_retention(&self) -> Result<Option<u16>> {
+        sqlx::query_scalar("SELECT retention_days FROM bin_settings WHERE id = 1")
+            .fetch_optional(&self.pool)
+            .await
+            .context("failed to read the bin's retention from local database")
+    }
+
+    async fn set_bin_retention(&self, days: u16) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO bin_settings (id, retention_days) VALUES (1, ?1)
+             ON CONFLICT (id) DO UPDATE SET retention_days = excluded.retention_days",
+        )
+        .bind(i64::from(days))
+        .execute(&self.pool)
+        .await
+        .context("failed to save the bin's retention to local database")?;
 
         Ok(())
     }
@@ -791,13 +866,14 @@ fn push_any_of<'a>(
 /// of them when `terms` is empty) and matches every one of `filters`.
 fn push_matching(query: &mut QueryBuilder<Sqlite>, terms: &[String], filters: &SearchFilters) {
     query.push(" FROM documents d");
+    // Documents in the bin match nothing.
     if terms.is_empty() {
-        query.push(" WHERE 1 = 1");
+        query.push(" WHERE d.trashed_at IS NULL");
     } else {
         query.push(
             " JOIN documents_fts_rowid_map m ON m.document_id = d.id
               JOIN documents_fts ON documents_fts.rowid = m.rowid
-              WHERE documents_fts MATCH ",
+              WHERE d.trashed_at IS NULL AND documents_fts MATCH ",
         );
         query.push_bind(fts_match_expression(terms));
     }
@@ -2697,8 +2773,31 @@ pub(super) mod tests {
         );
     }
 
+    /// The names of the documents in the bin, most recently trashed first,
+    /// with the time each went there.
+    async fn trashed_names(storage: &SqliteStorage) -> Vec<(String, i64)> {
+        storage
+            .list_trashed()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(metadata, trashed_at)| (metadata.name, trashed_at))
+            .collect()
+    }
+
+    /// The names of the documents [`Storage::list_documents`] lists.
+    async fn listed_names(storage: &SqliteStorage) -> Vec<String> {
+        storage
+            .list_documents(0, 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|metadata| metadata.name)
+            .collect()
+    }
+
     #[tokio::test]
-    async fn delete_folder_documents_deletes_only_the_documents_in_those_folders() {
+    async fn trash_folder_documents_trashes_only_the_documents_in_those_folders() {
         let storage = setup().await;
         save(&storage, searchable("health", 1).with_folder(HEALTH)).await;
         save(&storage, searchable("banking", 2).with_folder(BANKING)).await;
@@ -2706,18 +2805,11 @@ pub(super) mod tests {
         save(&storage, searchable("unfiled", 4)).await;
 
         storage
-            .delete_folder_documents(&[HEALTH, BANKING])
+            .trash_folder_documents(&[HEALTH, BANKING], 100)
             .await
             .unwrap();
 
-        let names: Vec<String> = storage
-            .list_documents(0, 10)
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|metadata| metadata.name)
-            .collect();
-        assert_eq!(names, ["money", "unfiled"]);
+        assert_eq!(listed_names(&storage).await, ["money", "unfiled"]);
         assert!(
             search_names(
                 &storage,
@@ -2728,6 +2820,192 @@ pub(super) mod tests {
             .await
             .is_empty()
         );
+        let mut trashed = trashed_names(&storage).await;
+        trashed.sort();
+        assert_eq!(
+            trashed,
+            [("banking".to_string(), 100), ("health".to_string(), 100)]
+        );
+    }
+
+    #[tokio::test]
+    async fn trash_folder_documents_keeps_when_those_already_in_the_bin_went_there() {
+        let storage = setup().await;
+        let id = save_ids(&storage, vec![searchable("health", 1).with_folder(HEALTH)]).await[0];
+        storage.trash_document(id, 50).await.unwrap();
+
+        storage
+            .trash_folder_documents(&[HEALTH], 100)
+            .await
+            .unwrap();
+
+        assert_eq!(trashed_names(&storage).await, [("health".to_string(), 50)]);
+    }
+
+    #[tokio::test]
+    async fn a_trashed_document_is_left_out_of_listings_searches_and_facets() {
+        let storage = setup().await;
+        let ids = save_ids(
+            &storage,
+            vec![
+                searchable("kept", 1).with_folder(HEALTH),
+                searchable("trashed", 2).with_folder(HEALTH),
+            ],
+        )
+        .await;
+
+        storage.trash_document(ids[1], 100).await.unwrap();
+
+        assert_eq!(listed_names(&storage).await, ["kept"]);
+        let filters = SearchFilters::default();
+        assert_eq!(
+            search_names(&storage, &[], &filters, SearchOrder::Newest).await,
+            ["kept"]
+        );
+        assert!(
+            search_names(&storage, &["trashed"], &filters, SearchOrder::Relevance)
+                .await
+                .is_empty()
+        );
+        let folders = storage
+            .count_documents_by(&[], &filters, FacetField::Folder)
+            .await
+            .unwrap();
+        assert_eq!(folders[0].count, 1);
+        assert_eq!(
+            storage.created_at_range(&[], &filters).await.unwrap(),
+            Some((1, 1))
+        );
+        // Still readable, to show it from the bin.
+        assert!(storage.get_metadata(ids[1]).await.unwrap().is_some());
+        assert!(storage.get_document(ids[1]).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_trashed_document_is_left_out_of_similarity_rankings() {
+        let storage = setup().await;
+        let kept = save_embedded(
+            &storage,
+            searchable("kept", 1).with_folder(HOUSING),
+            MODEL,
+            &[&[1.0, 0.0]],
+        )
+        .await;
+        let trashed = save_embedded(
+            &storage,
+            searchable("trashed", 2).with_folder(HOUSING),
+            MODEL,
+            &[&[1.0, 0.0]],
+        )
+        .await;
+
+        storage.trash_document(trashed, 100).await.unwrap();
+
+        let ranked = storage
+            .rank_by_similarity(&[1.0, 0.0], MODEL, &SearchFilters::default(), 10)
+            .await
+            .unwrap();
+        assert_eq!(ranked.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [kept]);
+        assert_eq!(by_folder(&storage, &[1.0, 0.0], &[HOUSING]).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn trash_document_keeps_when_it_first_went_to_the_bin() {
+        let storage = setup().await;
+        let id = save_ids(&storage, vec![searchable("doc", 1)]).await[0];
+
+        storage.trash_document(id, 100).await.unwrap();
+        storage.trash_document(id, 200).await.unwrap();
+
+        assert_eq!(trashed_names(&storage).await, [("doc".to_string(), 100)]);
+    }
+
+    #[tokio::test]
+    async fn trash_and_restore_do_nothing_for_a_missing_document() {
+        let storage = setup().await;
+
+        storage.trash_document(Uuid::now_v7(), 100).await.unwrap();
+        storage.restore_document(Uuid::now_v7()).await.unwrap();
+
+        assert!(trashed_names(&storage).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn restore_document_brings_it_back_where_it_was() {
+        let storage = setup().await;
+        let id = save_ids(&storage, vec![searchable("doc", 1).with_folder(HEALTH)]).await[0];
+        storage.trash_document(id, 100).await.unwrap();
+
+        storage.restore_document(id).await.unwrap();
+
+        assert!(trashed_names(&storage).await.is_empty());
+        let listed = storage.list_documents(0, 10).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].folder_id, Some(HEALTH));
+        assert_eq!(
+            search_names(
+                &storage,
+                &["doc"],
+                &SearchFilters::default(),
+                SearchOrder::Relevance
+            )
+            .await,
+            ["doc"]
+        );
+    }
+
+    #[tokio::test]
+    async fn list_trashed_lists_the_most_recently_trashed_first() {
+        let storage = setup().await;
+        let ids = save_ids(
+            &storage,
+            vec![
+                searchable("first", 1),
+                searchable("second", 2),
+                searchable("kept", 3),
+            ],
+        )
+        .await;
+
+        storage.trash_document(ids[0], 100).await.unwrap();
+        storage.trash_document(ids[1], 200).await.unwrap();
+
+        assert_eq!(
+            trashed_names(&storage).await,
+            [("second".to_string(), 200), ("first".to_string(), 100)]
+        );
+    }
+
+    #[tokio::test]
+    async fn trashed_before_lists_those_trashed_up_to_the_cutoff_oldest_first() {
+        let storage = setup().await;
+        let ids = save_ids(
+            &storage,
+            vec![
+                searchable("a", 1),
+                searchable("b", 2),
+                searchable("c", 3),
+                searchable("kept", 4),
+            ],
+        )
+        .await;
+        storage.trash_document(ids[0], 200).await.unwrap();
+        storage.trash_document(ids[1], 100).await.unwrap();
+        storage.trash_document(ids[2], 300).await.unwrap();
+
+        assert_eq!(storage.trashed_before(200).await.unwrap(), [ids[1], ids[0]]);
+        assert!(storage.trashed_before(99).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn bin_retention_is_none_until_set_then_the_last_one_set() {
+        let storage = setup().await;
+        assert_eq!(storage.bin_retention().await.unwrap(), None);
+
+        storage.set_bin_retention(7).await.unwrap();
+        storage.set_bin_retention(90).await.unwrap();
+
+        assert_eq!(storage.bin_retention().await.unwrap(), Some(90));
     }
 
     #[tokio::test]

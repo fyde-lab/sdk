@@ -25,9 +25,10 @@ use super::storage::{FacetField, Storage, StoredThumbnail, UNFILED};
 use super::thumbnail;
 use super::transcript::{self, Ocr, PAGE_SEPARATOR};
 use super::{
-    CachedEmbeddings, ChunkEmbedding, Document, DocumentEmbeddings, EmbeddingCache, EmbeddingKey,
-    FacetCount, Indexer, Metadata, SearchFacets, SearchFilters, SearchOrder, SearchQuery, Service,
-    SimilarDocument, THUMBNAIL_SIDE, Thumbnail, ThumbnailWake, UploadRequest, UploadSource,
+    CachedEmbeddings, ChunkEmbedding, DEFAULT_BIN_RETENTION_DAYS, Document, DocumentEmbeddings,
+    EmbeddingCache, EmbeddingKey, FacetCount, Indexer, MAX_BIN_RETENTION_DAYS, Metadata,
+    SearchFacets, SearchFilters, SearchOrder, SearchQuery, Service, SimilarDocument,
+    THUMBNAIL_SIDE, Thumbnail, ThumbnailWake, TrashedDocument, UploadRequest, UploadSource,
 };
 
 /// The only content type [`Service::upload`] currently accepts.
@@ -1136,11 +1137,92 @@ impl<S: Storage> Service for DocumentsClient<S> {
         self.publish(id, Change::DocumentMoved { folder_id }).await
     }
 
-    async fn delete(&self, id: Uuid) -> Result<()> {
+    async fn trash(&self, id: Uuid) -> Result<()> {
+        self.changelog
+            .send(id, &Change::DocumentTrashed)
+            .await
+            .with_context(|| format!("failed to publish putting document {id} in the bin"))
+    }
+
+    async fn restore(&self, id: Uuid) -> Result<()> {
+        self.changelog
+            .send(id, &Change::DocumentRestored)
+            .await
+            .with_context(|| format!("failed to publish restoring document {id} from the bin"))
+    }
+
+    async fn list_bin(&self) -> Result<Vec<TrashedDocument>> {
+        let retention = stored_bin_retention(&self.storage)
+            .await
+            .context("failed to list the bin")?;
+        let trashed = self
+            .storage
+            .list_trashed()
+            .await
+            .context("failed to list the documents in the bin")?;
+
+        Ok(trashed
+            .into_iter()
+            .map(|(metadata, trashed_at)| TrashedDocument {
+                metadata,
+                trashed_at,
+                deleted_at: deleted_at(trashed_at, retention),
+            })
+            .collect())
+    }
+
+    async fn delete_permanently(&self, id: Uuid) -> Result<()> {
         self.changelog
             .send(id, &Change::DocumentDeleted)
             .await
             .with_context(|| format!("failed to publish the deletion of document {id}"))
+    }
+
+    async fn empty_bin(&self) -> Result<u32> {
+        let trashed = self
+            .storage
+            .list_trashed()
+            .await
+            .context("failed to list the documents in the bin to empty it")?;
+        let total = trashed.len();
+        for (deleted, (metadata, _)) in trashed.iter().enumerate() {
+            let id = metadata.id;
+            self.changelog
+                .send(id, &Change::DocumentDeleted)
+                .await
+                .with_context(|| {
+                    format!(
+                        "failed to publish the deletion of document {id} while emptying the bin, \
+                         after deleting {deleted} of its {total} documents"
+                    )
+                })?;
+        }
+
+        Ok(total as u32)
+    }
+
+    async fn bin_retention(&self) -> Result<u16> {
+        stored_bin_retention(&self.storage)
+            .await
+            .context("failed to read how long documents stay in the bin")
+    }
+
+    async fn set_bin_retention(&self, days: u16) -> Result<()> {
+        if !(1..=MAX_BIN_RETENTION_DAYS).contains(&days) {
+            return Err(ErrorKind::InvalidBinRetention(days).into());
+        }
+        let current = stored_bin_retention(&self.storage)
+            .await
+            .context("failed to read how long documents stay in the bin")?;
+        if current == days {
+            return Ok(());
+        }
+
+        // About the whole account, not any one document.
+        self.changelog
+            .send(Uuid::nil(), &Change::BinRetentionChanged { days })
+            .await
+            .with_context(|| format!("failed to publish keeping documents {days} days in the bin"))
     }
 
     async fn start_sync(&self) -> Result<()> {
@@ -1743,6 +1825,135 @@ fn spawn_model_loading(
 /// thumbnail, for a renderer that might).
 const UNDRAWABLE_THUMBNAIL: &[u8] = &[];
 
+/// Seconds in a day, the bin's retention's unit.
+const DAY_SECONDS: i64 = 86_400;
+
+/// How long the bin's purge job waits between two passes.
+const BIN_PURGE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// How long the bin's purge job waits for sync to catch up, or after a
+/// failed pass, before looking again.
+const BIN_PURGE_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How many days documents stay in the bin, as the last
+/// `BinRetentionChanged` consumed into `storage` set it, else
+/// [`DEFAULT_BIN_RETENTION_DAYS`].
+async fn stored_bin_retention(storage: &impl Storage) -> Result<u16> {
+    Ok(storage
+        .bin_retention()
+        .await
+        .context("failed to read the bin's retention from local storage")?
+        .unwrap_or(DEFAULT_BIN_RETENTION_DAYS))
+}
+
+/// When a document that went to the bin at `trashed_at` is deleted for
+/// good, documents staying there `retention` days.
+fn deleted_at(trashed_at: i64, retention: u16) -> i64 {
+    trashed_at + i64::from(retention) * DAY_SECONDS
+}
+
+/// Now, in Unix seconds.
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+/// The background task [`start_bin_purge_job`] starts, aborted when dropped.
+pub(crate) struct BinPurgeJob(tokio::task::AbortHandle);
+
+impl Drop for BinPurgeJob {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Starts deleting for good, on its own task, the documents cached in
+/// `storage` that have been in the bin longer than its retention, through
+/// `changelog` (see [`purge_bin`]).
+pub(crate) fn start_bin_purge_job<S: Storage + 'static>(
+    storage: S,
+    changelog: Arc<dyn ChangelogService>,
+) -> BinPurgeJob {
+    BinPurgeJob(
+        tokio::spawn(purge_bin(storage, changelog).instrument(tracing::debug_span!("bin_purge")))
+            .abort_handle(),
+    )
+}
+
+/// Every [`BIN_PURGE_INTERVAL`], publishes a `DocumentDeleted` for each
+/// document cached in `storage` past its time in the bin (see
+/// [`purge_expired`]), but only once `changelog`'s sync has caught up, so
+/// that a restore or a retention change published from another device is
+/// applied first: until then (signed out included), and after a failure,
+/// looks again after [`BIN_PURGE_RETRY_AFTER`]. Never returns.
+async fn purge_bin(storage: impl Storage, changelog: Arc<dyn ChangelogService>) {
+    let mut published = HashSet::new();
+    loop {
+        let wait = if !changelog.sync_progress().is_caught_up() {
+            BIN_PURGE_RETRY_AFTER
+        } else {
+            match purge_expired(&storage, &*changelog, now_unix(), &mut published).await {
+                Ok(deleted) => {
+                    if deleted > 0 {
+                        tracing::debug!("deleted {deleted} documents past their time in the bin");
+                    }
+                    BIN_PURGE_INTERVAL
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        code = ?err.code(),
+                        "failed to empty the bin of its expired documents, trying again in {}s: {err}",
+                        BIN_PURGE_RETRY_AFTER.as_secs()
+                    );
+                    BIN_PURGE_RETRY_AFTER
+                }
+            }
+        };
+        tokio::time::sleep(wait).await;
+    }
+}
+
+/// Publishes a `DocumentDeleted` through `changelog` for each document
+/// cached in `storage` that went to the bin at least its retention before
+/// `now`, oldest first, returning how many. Skips those in `published` (a
+/// previous pass's, not consumed yet), adding the ones it publishes, and
+/// forgets those no longer past their time (consumed, or restored).
+async fn purge_expired(
+    storage: &impl Storage,
+    changelog: &dyn ChangelogService,
+    now: i64,
+    published: &mut HashSet<Uuid>,
+) -> Result<usize> {
+    let retention = stored_bin_retention(storage)
+        .await
+        .context("failed to look for documents past their time in the bin")?;
+    let cutoff = now - i64::from(retention) * DAY_SECONDS;
+    let expired = storage
+        .trashed_before(cutoff)
+        .await
+        .context("failed to list the documents past their time in the bin")?;
+    published.retain(|id| expired.contains(id));
+
+    let mut deleted = 0;
+    for id in expired {
+        if published.contains(&id) {
+            continue;
+        }
+        changelog
+            .send(id, &Change::DocumentDeleted)
+            .await
+            .with_context(|| {
+                format!("failed to publish the deletion of document {id}, past its time in the bin")
+            })?;
+        published.insert(id);
+        deleted += 1;
+    }
+
+    Ok(deleted)
+}
+
 /// How many documents the thumbnail job looks up at a time.
 const THUMBNAIL_BATCH: i64 = 32;
 
@@ -1878,7 +2089,9 @@ mod tests {
     use super::super::transcript::MockOcr;
     use super::super::transcript::tests::{build_pdf, build_pdf_from, text_at};
     use super::super::{Attribute, DocumentType};
-    use super::super::{FakeDocument, FakeMetadata, MockEmbeddingCache, MockIndexer};
+    use super::super::{
+        FakeDocument, FakeMetadata, FakeTrashedDocument, MockEmbeddingCache, MockIndexer,
+    };
     use super::*;
     use crate::domains::folders::{FakeFolder, folders_listing, no_folders};
 
@@ -4058,30 +4271,322 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_publishes_a_deleted_event_for_the_document_alone() {
+    async fn delete_permanently_publishes_a_deleted_event_for_the_document_alone() {
         let id = Uuid::now_v7();
         let changelog = Arc::new(RecordingChangelog::default());
         // `MockStorage` without expectations: deleting never touches the
         // local cache itself, nor checks the document is in it.
         let client = publishing_client(changelog.clone());
 
-        client.delete(id).await.unwrap();
+        client.delete_permanently(id).await.unwrap();
 
         let sent = changelog.sent.lock().unwrap();
         assert_eq!(*sent, vec![(id, Change::DocumentDeleted)]);
     }
 
     #[tokio::test]
-    async fn delete_fails_with_context_when_publishing_fails() {
+    async fn delete_permanently_fails_with_context_when_publishing_fails() {
         let changelog = Arc::new(RecordingChangelog {
             fail_send: true,
             ..Default::default()
         });
         let client = publishing_client(changelog);
 
-        let err = client.delete(Uuid::now_v7()).await.unwrap_err();
+        let err = client.delete_permanently(Uuid::now_v7()).await.unwrap_err();
 
         assert!(err.has_context(), "missing context: {err}");
+    }
+
+    #[tokio::test]
+    async fn trash_and_restore_publish_their_event_for_the_document_alone() {
+        let id = Uuid::now_v7();
+        let changelog = Arc::new(RecordingChangelog::default());
+        // `MockStorage` without expectations: neither touches the local
+        // cache itself, nor checks the document is in it.
+        let client = publishing_client(changelog.clone());
+
+        client.trash(id).await.unwrap();
+        client.restore(id).await.unwrap();
+
+        let sent = changelog.sent.lock().unwrap();
+        assert_eq!(
+            *sent,
+            vec![
+                (id, Change::DocumentTrashed),
+                (id, Change::DocumentRestored)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn trash_fails_with_context_when_publishing_fails() {
+        let changelog = Arc::new(RecordingChangelog {
+            fail_send: true,
+            ..Default::default()
+        });
+        let client = publishing_client(changelog);
+
+        let err = client.trash(Uuid::now_v7()).await.unwrap_err();
+
+        assert!(err.has_context(), "missing context: {err}");
+    }
+
+    /// A client over `storage`, publishing through `changelog`, for the
+    /// bin's tests.
+    fn bin_client(
+        storage: MockStorage,
+        changelog: Arc<RecordingChangelog>,
+    ) -> DocumentsClient<MockStorage> {
+        DocumentsClient::new(
+            storage,
+            changelog,
+            None,
+            Arc::new(MockAttributesService::new()),
+            unused_indexer(),
+            unused_embedder(),
+            unused_cache(),
+            unused_classifier(),
+            no_folders(),
+            no_ocr(),
+            finding_no_attributes(),
+        )
+    }
+
+    /// Expects `storage` to be asked for the bin's retention, answering
+    /// `days` (`None`: never set).
+    fn expect_retention(storage: &mut MockStorage, days: Option<u16>) {
+        storage.expect_bin_retention().returning(move || Ok(days));
+    }
+
+    #[tokio::test]
+    async fn list_bin_dates_each_deletion_by_the_accounts_retention() {
+        let first = FakeMetadata::new().build();
+        let second = FakeMetadata::new().build();
+        let mut storage = MockStorage::new();
+        expect_retention(&mut storage, Some(7));
+        let trashed = vec![(second.clone(), 2_000_000), (first.clone(), 1_000_000)];
+        storage
+            .expect_list_trashed()
+            .times(1)
+            .returning(move || Ok(trashed.clone()));
+        let client = bin_client(storage, Arc::new(RecordingChangelog::default()));
+
+        let bin = client.list_bin().await.unwrap();
+
+        assert_eq!(
+            bin,
+            vec![
+                FakeTrashedDocument::new()
+                    .with_metadata(second)
+                    .with_trashed_at(2_000_000)
+                    .with_deleted_at(2_000_000 + 7 * 86_400)
+                    .build(),
+                FakeTrashedDocument::new()
+                    .with_metadata(first)
+                    .with_trashed_at(1_000_000)
+                    .with_deleted_at(1_000_000 + 7 * 86_400)
+                    .build(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn bin_retention_is_30_days_until_the_account_sets_another() {
+        let mut storage = MockStorage::new();
+        expect_retention(&mut storage, None);
+        let client = bin_client(storage, Arc::new(RecordingChangelog::default()));
+
+        assert_eq!(client.bin_retention().await.unwrap(), 30);
+    }
+
+    #[tokio::test]
+    async fn bin_retention_is_the_last_one_synced() {
+        let mut storage = MockStorage::new();
+        expect_retention(&mut storage, Some(90));
+        let client = bin_client(storage, Arc::new(RecordingChangelog::default()));
+
+        assert_eq!(client.bin_retention().await.unwrap(), 90);
+    }
+
+    #[tokio::test]
+    async fn set_bin_retention_publishes_it_for_the_whole_account() {
+        let mut storage = MockStorage::new();
+        expect_retention(&mut storage, None);
+        let changelog = Arc::new(RecordingChangelog::default());
+        let client = bin_client(storage, changelog.clone());
+
+        client.set_bin_retention(7).await.unwrap();
+
+        let sent = changelog.sent.lock().unwrap();
+        assert_eq!(
+            *sent,
+            vec![(Uuid::nil(), Change::BinRetentionChanged { days: 7 })]
+        );
+    }
+
+    #[tokio::test]
+    async fn set_bin_retention_publishes_nothing_when_it_already_is_that() {
+        let mut storage = MockStorage::new();
+        expect_retention(&mut storage, None);
+        let changelog = Arc::new(RecordingChangelog::default());
+        let client = bin_client(storage, changelog.clone());
+
+        client.set_bin_retention(30).await.unwrap();
+
+        assert!(changelog.sent.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn set_bin_retention_refuses_less_than_a_day_or_more_than_a_year() {
+        for days in [0, 366] {
+            let changelog = Arc::new(RecordingChangelog::default());
+            // `MockStorage` without expectations: refused before reading
+            // anything.
+            let client = bin_client(MockStorage::new(), changelog.clone());
+
+            let err = client.set_bin_retention(days).await.unwrap_err();
+
+            assert_eq!(err.code(), ErrorCode::InvalidBinRetention, "{days}");
+            assert!(changelog.sent.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_bin_deletes_every_document_in_it_for_good() {
+        let first = FakeMetadata::new().build();
+        let second = FakeMetadata::new().build();
+        let ids = vec![second.id, first.id];
+        let mut storage = MockStorage::new();
+        storage
+            .expect_list_trashed()
+            .times(1)
+            .returning(move || Ok(vec![(second.clone(), 2), (first.clone(), 1)]));
+        let changelog = Arc::new(RecordingChangelog::default());
+        let client = bin_client(storage, changelog.clone());
+
+        assert_eq!(client.empty_bin().await.unwrap(), 2);
+
+        let sent = changelog.sent.lock().unwrap();
+        assert_eq!(
+            *sent,
+            ids.into_iter()
+                .map(|id| (id, Change::DocumentDeleted))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_bin_fails_with_context_when_a_deletion_cant_be_published() {
+        let mut storage = MockStorage::new();
+        storage
+            .expect_list_trashed()
+            .times(1)
+            .returning(|| Ok(vec![(FakeMetadata::new().build(), 1)]));
+        let changelog = Arc::new(RecordingChangelog {
+            fail_send: true,
+            ..Default::default()
+        });
+        let client = bin_client(storage, changelog);
+
+        let err = client.empty_bin().await.unwrap_err();
+
+        assert!(err.has_context(), "missing context: {err}");
+    }
+
+    const NOW: i64 = 100 * 86_400;
+
+    #[tokio::test]
+    async fn purge_expired_deletes_the_documents_past_the_retention() {
+        let expired = [Uuid::now_v7(), Uuid::now_v7()];
+        let mut storage = MockStorage::new();
+        expect_retention(&mut storage, Some(7));
+        storage
+            .expect_trashed_before()
+            .with(mockall::predicate::eq(NOW - 7 * 86_400))
+            .times(1)
+            .returning(move |_| Ok(expired.to_vec()));
+        let changelog = RecordingChangelog::default();
+        let mut published = HashSet::new();
+
+        let deleted = purge_expired(&storage, &changelog, NOW, &mut published)
+            .await
+            .unwrap();
+
+        assert_eq!(deleted, 2);
+        assert_eq!(
+            *changelog.sent.lock().unwrap(),
+            expired
+                .iter()
+                .map(|id| (*id, Change::DocumentDeleted))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(published, expired.into_iter().collect());
+    }
+
+    #[tokio::test]
+    async fn purge_expired_uses_the_default_retention_until_one_is_set() {
+        let mut storage = MockStorage::new();
+        expect_retention(&mut storage, None);
+        storage
+            .expect_trashed_before()
+            .with(mockall::predicate::eq(NOW - 30 * 86_400))
+            .times(1)
+            .returning(|_| Ok(Vec::new()));
+        let changelog = RecordingChangelog::default();
+
+        let deleted = purge_expired(&storage, &changelog, NOW, &mut HashSet::new())
+            .await
+            .unwrap();
+
+        assert_eq!(deleted, 0);
+        assert!(changelog.sent.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn purge_expired_skips_deletions_published_but_not_synced_yet_and_forgets_the_rest() {
+        let pending = Uuid::now_v7();
+        let new = Uuid::now_v7();
+        let gone = Uuid::now_v7();
+        let mut storage = MockStorage::new();
+        expect_retention(&mut storage, None);
+        storage
+            .expect_trashed_before()
+            .times(1)
+            .returning(move |_| Ok(vec![pending, new]));
+        let changelog = RecordingChangelog::default();
+        let mut published = HashSet::from([pending, gone]);
+
+        let deleted = purge_expired(&storage, &changelog, NOW, &mut published)
+            .await
+            .unwrap();
+
+        assert_eq!(deleted, 1);
+        assert_eq!(
+            *changelog.sent.lock().unwrap(),
+            vec![(new, Change::DocumentDeleted)]
+        );
+        assert_eq!(published, HashSet::from([pending, new]));
+    }
+
+    #[tokio::test]
+    async fn purge_expired_fails_with_context_when_a_deletion_cant_be_published() {
+        let mut storage = MockStorage::new();
+        expect_retention(&mut storage, None);
+        storage
+            .expect_trashed_before()
+            .returning(|_| Ok(vec![Uuid::now_v7()]));
+        let changelog = RecordingChangelog {
+            fail_send: true,
+            ..Default::default()
+        };
+        let mut published = HashSet::new();
+
+        let err = purge_expired(&storage, &changelog, NOW, &mut published)
+            .await
+            .unwrap_err();
+
+        assert!(err.has_context(), "missing context: {err}");
+        assert!(published.is_empty());
     }
 
     #[tokio::test]

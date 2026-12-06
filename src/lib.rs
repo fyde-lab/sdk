@@ -220,6 +220,10 @@ pub struct Client {
     /// (unless [`BackgroundJobs::thumbnails`] is off). Never read: it only
     /// exists so dropping the `Client` stops it.
     _thumbnail_job: Option<domains::documents::ThumbnailJob>,
+    /// The bin's background purge started by `init`, deleting for good the
+    /// documents past their time there. Never read: it only exists so
+    /// dropping the `Client` stops it.
+    _bin_purge_job: domains::documents::BinPurgeJob,
     /// The scraper reports' background upload started by `init`. Never
     /// read: it only exists so dropping the `Client` stops it.
     _report_upload_job: domains::scrapers::ReportUploadJob,
@@ -317,6 +321,10 @@ impl Client {
         let sources_file = domains::sources_file::init(scripts.clone(), folders.clone());
         let usage = domains::usage::init(channel.clone(), sessions.clone());
         let attributes = domains::documents::attributes::init(channel.clone(), sessions.clone());
+        // Not a `BackgroundJobs` switch: off, documents would never leave
+        // the bin on this device. Only publishes while sync is caught up.
+        let bin_purge_job =
+            domains::documents::start_bin_purge_job(sqlite.pool().clone(), changelog.clone());
         let documents = domains::documents::init(
             sqlite.pool().clone(),
             changelog,
@@ -404,6 +412,7 @@ impl Client {
             users,
             _model_loading: model_loading,
             _thumbnail_job: thumbnail_job,
+            _bin_purge_job: bin_purge_job,
             _report_upload_job: report_upload_job,
             _instance_lock: instance_lock,
         })
@@ -804,7 +813,9 @@ pub fn use_in_process_keystore_for_tests() -> Result<()> {
 /// production code.
 #[cfg(feature = "testing")]
 pub mod testing {
-    pub use crate::domains::documents::{FakeChangelogEvent, FakeDocument, FakeMetadata};
+    pub use crate::domains::documents::{
+        FakeChangelogEvent, FakeDocument, FakeMetadata, FakeTrashedDocument,
+    };
     pub use crate::domains::folders::FakeFolder;
     pub use crate::domains::mcp::FakeMcpServer;
     pub use crate::domains::scripts::FakeScript;

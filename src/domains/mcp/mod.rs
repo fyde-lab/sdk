@@ -56,7 +56,9 @@ pub(crate) use models::{
 pub(crate) use models::{FakeDocumentPage, FakeDocumentText};
 
 use crate::Result;
-use crate::domains::documents::{Service as DocumentsService, SimilarDocument, Thumbnail};
+use crate::domains::documents::{
+    Service as DocumentsService, SimilarDocument, Thumbnail, TrashedDocument,
+};
 use crate::domains::folders::{Folder, Service as FoldersService};
 use crate::domains::secrets::Service as SecretsService;
 use crate::domains::settings::Service as SettingsService;
@@ -170,6 +172,16 @@ pub(crate) trait Tools: Send + Sync {
 
     /// Moves the folder `id` under `parent_id` (`None` for the top level).
     async fn move_folder(&self, id: Uuid, parent_id: Option<Uuid>) -> Result<()>;
+
+    /// Puts the document `id` in the bin, returning how many days it can
+    /// be restored for. Never deletes for good.
+    async fn move_to_bin(&self, id: Uuid) -> Result<u16>;
+
+    /// The documents in the bin synced here, most recently trashed first.
+    async fn bin(&self) -> Result<Vec<TrashedDocument>>;
+
+    /// Takes the document `id` out of the bin, back where it was.
+    async fn restore_from_bin(&self, id: Uuid) -> Result<()>;
 }
 
 /// The local MCP server's service, both as callers see it ([`Service`]) and
