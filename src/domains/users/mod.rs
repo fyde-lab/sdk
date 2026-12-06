@@ -412,11 +412,12 @@ pub trait Service: Send + Sync {
     async fn change_password(&self, old_password: &str, new_password: &str) -> Result<()>;
 
     /// Deletes the account behind the current session, for good: the
-    /// server deletes everything it holds (the encrypted vault, sources'
-    /// installations, recovery key, every session), then this device is
-    /// wiped exactly as [`Service::logout`] wipes it. Other devices find out
-    /// at their next call (their session is gone, so they wipe themselves
-    /// too).
+    /// server marks it deleted at once (it can no longer sign in, and every
+    /// session of it is refused), then erases everything it holds (the
+    /// encrypted vault, sources' installations, recovery key, sessions)
+    /// shortly after, in the background; this device is wiped exactly as
+    /// [`Service::logout`] wipes it. Other devices find out at their next
+    /// call (their session is refused, so they wipe themselves too).
     ///
     /// `password` is proven to the server, not only checked locally: an
     /// OPAQUE login exchange (`StartDeleteAccount`/`FinishDeleteAccount`)
