@@ -12,6 +12,9 @@
 /// A provider the embedding application installed before stays: rustls
 /// only takes the first, which is fine, as either can run the TLS.
 pub(crate) fn client_builder() -> reqwest::ClientBuilder {
+    // Deprecated since rustls 0.23.48 for its lack of post-quantum key
+    // exchange; its replacement is `aws-lc-rs`, which the SDK keeps out.
+    #[allow(deprecated, reason = "ring stays the provider: aws-lc-rs is kept out")]
     let _ = rustls::crypto::ring::default_provider().install_default();
     reqwest::Client::builder()
 }

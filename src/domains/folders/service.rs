@@ -366,10 +366,15 @@ fn unique_name(folders: &[Folder], parent_id: Option<Uuid>, name: &str, id: Uuid
     if !taken.contains(&name.to_lowercase()) {
         return name.to_string();
     }
-    (2..)
-        .map(|n| format!("{name} ({n})"))
-        .find(|candidate| !taken.contains(&candidate.to_lowercase()))
-        .expect("an unbounded range always yields a free name")
+    // At most `taken.len() + 1` candidates: one of them is free.
+    let mut n = 2u64;
+    loop {
+        let candidate = format!("{name} ({n})");
+        if !taken.contains(&candidate.to_lowercase()) {
+            return candidate;
+        }
+        n += 1;
+    }
 }
 
 /// Whether `id` sits somewhere below `ancestor`.
