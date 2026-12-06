@@ -276,7 +276,9 @@ impl<D: DocumentStorage, S: ScriptStorage, P: ScraperStateStorage, O: CursorStor
     /// Applies `event` to local storage: caches (and indexes) the document
     /// it uploads, patches the document, folder or installation it changes
     /// (ignoring one that isn't saved here: a skipped duplicate, or one
-    /// deleted meanwhile), removes the one it deletes.
+    /// deleted meanwhile), puts in the bin (or back) the document it
+    /// trashes (or restores), as of the event's time, removes the one it
+    /// deletes.
     async fn apply(&self, event: &ChangelogEvent) -> Result<()> {
         let id = event.subject_id;
         let applied = || format!("failed to apply changelog event {}", event.id);
@@ -343,6 +345,21 @@ impl<D: DocumentStorage, S: ScriptStorage, P: ScraperStateStorage, O: CursorStor
                     .with_context(applied)
             }
             Change::DocumentDeleted => self.indexer.delete_document(id).await.with_context(applied),
+            Change::DocumentTrashed => self
+                .document_storage
+                .trash_document(id, event.recorded_at())
+                .await
+                .with_context(applied),
+            Change::DocumentRestored => self
+                .document_storage
+                .restore_document(id)
+                .await
+                .with_context(applied),
+            Change::BinRetentionChanged { days } => self
+                .document_storage
+                .set_bin_retention(*days)
+                .await
+                .with_context(applied),
             Change::ScriptInstalled {
                 label,
                 script,
@@ -440,7 +457,7 @@ impl<D: DocumentStorage, S: ScriptStorage, P: ScraperStateStorage, O: CursorStor
                 .with_context(applied),
             Change::FolderDeleted { contents } => self
                 .folders
-                .apply_delete(id, *contents)
+                .apply_delete(id, *contents, event.recorded_at())
                 .await
                 .with_context(applied),
         }
@@ -1666,9 +1683,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn consume_applies_a_delete_folder_event() {
+    async fn consume_applies_a_delete_folder_event_as_of_its_time() {
         let folder_id = Uuid::now_v7();
-        let event_id = Uuid::now_v7();
+        let event_id = event_id_at(1_700_000_000);
         let event = change_proto_event(
             event_id,
             folder_id,
@@ -1682,9 +1699,10 @@ mod tests {
             .with(
                 mockall::predicate::eq(folder_id),
                 mockall::predicate::eq(FolderContents::Keep),
+                mockall::predicate::eq(1_700_000_000),
             )
             .times(1)
-            .returning(|_, _| Ok(()));
+            .returning(|_, _, _| Ok(()));
         let client = client_applying_folders(event, cursor_storage_consuming(event_id), folders);
 
         client.consume_once(&mut |_| {}).await.unwrap();
@@ -1756,6 +1774,86 @@ mod tests {
         assert_eq!(received.len(), 1);
         assert_eq!(received[0].event_type(), EventType::DocumentDeleted);
         assert_eq!(received[0].subject_id, document_id);
+    }
+
+    /// Sets up what a mock is expected to be called with.
+    type ExpectOn<M> = Box<dyn Fn(&mut M)>;
+
+    /// A time-ordered event id recorded at `seconds` past the Unix epoch.
+    fn event_id_at(seconds: u64) -> Uuid {
+        Uuid::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, seconds, 0))
+    }
+
+    #[tokio::test]
+    async fn consume_applies_the_bins_events_to_the_cached_documents() {
+        let document_id = Uuid::now_v7();
+        let cases: Vec<(Change, ExpectOn<MockStorage>)> = vec![
+            (
+                Change::DocumentTrashed,
+                Box::new(move |storage: &mut MockStorage| {
+                    storage
+                        .expect_trash_document()
+                        .with(
+                            mockall::predicate::eq(document_id),
+                            mockall::predicate::eq(1_700_000_000),
+                        )
+                        .times(1)
+                        .returning(|_, _| Ok(()));
+                }),
+            ),
+            (
+                Change::DocumentRestored,
+                Box::new(move |storage: &mut MockStorage| {
+                    storage
+                        .expect_restore_document()
+                        .with(mockall::predicate::eq(document_id))
+                        .times(1)
+                        .returning(|_| Ok(()));
+                }),
+            ),
+            (
+                Change::BinRetentionChanged { days: 7 },
+                Box::new(|storage: &mut MockStorage| {
+                    storage
+                        .expect_set_bin_retention()
+                        .with(mockall::predicate::eq(7))
+                        .times(1)
+                        .returning(|_| Ok(()));
+                }),
+            ),
+        ];
+
+        for (change, expect) in cases {
+            let event_id = event_id_at(1_700_000_000);
+            let mut mock_grpc = counting_grpc();
+            let proto = change_proto_event(event_id, document_id, &change);
+            mock_grpc
+                .expect_consume_since()
+                .returning(move |_| Ok(futures::stream::iter(vec![Ok(proto.clone())]).boxed()));
+            let mut document_storage = MockStorage::new();
+            expect(&mut document_storage);
+            // No `expect_prepare()`: the bin's events embed nothing.
+            let client = ChangelogClient::new(
+                mock_grpc,
+                document_storage,
+                Arc::new(MockIndexer::new()),
+                MockScriptStorage::new(),
+                MockStateStorage::new(),
+                Arc::new(MockApplier::new()),
+                cursor_storage_consuming(event_id),
+                reachable_server_state(),
+                fake_secrets(),
+            );
+
+            let mut received = Vec::new();
+            client
+                .consume_once(&mut |event| received.push(event))
+                .await
+                .unwrap();
+
+            assert_eq!(received.len(), 1, "{change:?}");
+            assert_eq!(received[0].event_type(), change.event_type());
+        }
     }
 
     #[tokio::test]

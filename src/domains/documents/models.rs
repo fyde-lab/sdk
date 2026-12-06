@@ -535,6 +535,21 @@ pub struct SimilarDocument {
     pub confidence: f32,
 }
 
+/// A document in the bin (see [`super::Service::list_bin`]): left out of
+/// every listing and search until it's restored, or deleted for good at
+/// [`Self::deleted_at`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrashedDocument {
+    pub metadata: Metadata,
+    /// When it went to the bin, in Unix seconds (the server's time).
+    pub trashed_at: i64,
+    /// When it's deleted for good, in Unix seconds: [`Self::trashed_at`]
+    /// plus the account's current retention (see
+    /// [`super::Service::bin_retention`]). Past it, it goes as soon as a
+    /// device of the account has caught up with sync.
+    pub deleted_at: i64,
+}
+
 /// Builds a [`Metadata`] filled with random-but-plausible data, overridable
 /// field by field, for use in tests.
 #[cfg(any(test, feature = "testing"))]
@@ -684,6 +699,54 @@ impl FakeDocument {
     }
 
     pub fn build(self) -> Document {
+        self.document
+    }
+}
+
+/// Builds a [`TrashedDocument`] filled with random-but-plausible data,
+/// overridable field by field, for use in tests.
+#[cfg(any(test, feature = "testing"))]
+pub struct FakeTrashedDocument {
+    document: TrashedDocument,
+}
+
+#[cfg(any(test, feature = "testing"))]
+impl Default for FakeTrashedDocument {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(any(test, feature = "testing"))]
+impl FakeTrashedDocument {
+    /// Trashed some time ago, deleted for good 30 days after.
+    pub fn new() -> Self {
+        let trashed_at = crate::tools::testing::random_past_timestamp();
+        Self {
+            document: TrashedDocument {
+                metadata: FakeMetadata::new().build(),
+                trashed_at,
+                deleted_at: trashed_at + 30 * 86_400,
+            },
+        }
+    }
+
+    pub fn with_metadata(mut self, metadata: Metadata) -> Self {
+        self.document.metadata = metadata;
+        self
+    }
+
+    pub fn with_trashed_at(mut self, trashed_at: i64) -> Self {
+        self.document.trashed_at = trashed_at;
+        self
+    }
+
+    pub fn with_deleted_at(mut self, deleted_at: i64) -> Self {
+        self.document.deleted_at = deleted_at;
+        self
+    }
+
+    pub fn build(self) -> TrashedDocument {
         self.document
     }
 }

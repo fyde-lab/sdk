@@ -24,9 +24,22 @@ pub enum EventType {
     /// A document moved to another folder, or to À classer (see
     /// `documents::Service::move_document`).
     DocumentMoved,
-    /// A document was deleted (see `documents::Service::delete`). Carries
-    /// only the document's id as `subject_id`.
+    /// A document was deleted for good (see
+    /// `documents::Service::delete_permanently` and `empty_bin`, and the
+    /// bin's purge job). Carries only the document's id as `subject_id`.
     DocumentDeleted,
+    /// A document went to the bin (see `documents::Service::trash`).
+    /// Carries only the document's id as `subject_id`; the time it went
+    /// there is its event id's.
+    DocumentTrashed,
+    /// A document came back from the bin (see
+    /// `documents::Service::restore`). Carries only the document's id as
+    /// `subject_id`.
+    DocumentRestored,
+    /// How long documents stay in the bin changed (see
+    /// `documents::Service::set_bin_retention`). Its `subject_id` is nil:
+    /// it's about the whole account.
+    BinRetentionChanged,
     /// A folder was created (see `folders::Service::create`).
     FolderCreated,
     /// A folder's name changed (see `folders::Service::update`).
@@ -102,6 +115,12 @@ pub(crate) enum Change {
         folder_id: Option<Uuid>,
     },
     DocumentDeleted,
+    DocumentTrashed,
+    DocumentRestored,
+    /// In days.
+    BinRetentionChanged {
+        days: u16,
+    },
     FolderCreated {
         parent_id: Option<Uuid>,
         name: String,
@@ -152,6 +171,9 @@ impl Change {
             Self::DocumentAttributesUpdated { .. } => EventType::DocumentAttributesUpdated,
             Self::DocumentMoved { .. } => EventType::DocumentMoved,
             Self::DocumentDeleted => EventType::DocumentDeleted,
+            Self::DocumentTrashed => EventType::DocumentTrashed,
+            Self::DocumentRestored => EventType::DocumentRestored,
+            Self::BinRetentionChanged { .. } => EventType::BinRetentionChanged,
             Self::FolderCreated { .. } => EventType::FolderCreated,
             Self::FolderRenamed { .. } => EventType::FolderRenamed,
             Self::FolderAppearanceChanged { .. } => EventType::FolderAppearanceChanged,
@@ -229,6 +251,19 @@ impl ChangelogEvent {
 
     pub fn subject_id(&self) -> Uuid {
         self.subject_id
+    }
+
+    /// When the server recorded it, in Unix seconds: its id's time (the
+    /// server assigns time-ordered UUIDv7 ids), so the same on every
+    /// device, whatever its clock. This device's current time for an id
+    /// carrying none.
+    pub fn recorded_at(&self) -> i64 {
+        match self.id.get_timestamp() {
+            Some(timestamp) => timestamp.to_unix().0 as i64,
+            None => std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_secs() as i64),
+        }
     }
 
     /// The uploaded document's content, for a `DocumentUploaded` event.
@@ -369,6 +404,9 @@ mod tests {
                 folder_id: Some(Uuid::now_v7()),
             },
             Change::DocumentDeleted,
+            Change::DocumentTrashed,
+            Change::DocumentRestored,
+            Change::BinRetentionChanged { days: 30 },
             Change::FolderCreated {
                 parent_id: None,
                 name: "Travail".to_string(),
@@ -428,6 +466,9 @@ mod tests {
                 EventType::DocumentAttributesUpdated,
                 EventType::DocumentMoved,
                 EventType::DocumentDeleted,
+                EventType::DocumentTrashed,
+                EventType::DocumentRestored,
+                EventType::BinRetentionChanged,
                 EventType::FolderCreated,
                 EventType::FolderRenamed,
                 EventType::FolderAppearanceChanged,
@@ -441,6 +482,19 @@ mod tests {
                 EventType::ScriptUninstalled,
             ]
         );
+    }
+
+    #[test]
+    fn recorded_at_is_the_time_of_its_id() {
+        let id = Uuid::new_v7(uuid::Timestamp::from_unix(
+            uuid::NoContext,
+            1_700_000_000,
+            0,
+        ));
+
+        let event = FakeChangelogEvent::new().with_id(id).build();
+
+        assert_eq!(event.recorded_at(), 1_700_000_000);
     }
 
     #[test]

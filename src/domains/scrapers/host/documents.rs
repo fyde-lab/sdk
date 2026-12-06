@@ -503,7 +503,31 @@ mod tests {
             unimplemented!()
         }
 
-        async fn delete(&self, _id: Uuid) -> crate::Result<()> {
+        async fn trash(&self, _id: Uuid) -> crate::Result<()> {
+            unimplemented!()
+        }
+
+        async fn restore(&self, _id: Uuid) -> crate::Result<()> {
+            unimplemented!()
+        }
+
+        async fn list_bin(&self) -> crate::Result<Vec<crate::domains::documents::TrashedDocument>> {
+            unimplemented!()
+        }
+
+        async fn delete_permanently(&self, _id: Uuid) -> crate::Result<()> {
+            unimplemented!()
+        }
+
+        async fn empty_bin(&self) -> crate::Result<u32> {
+            unimplemented!()
+        }
+
+        async fn bin_retention(&self) -> crate::Result<u16> {
+            unimplemented!()
+        }
+
+        async fn set_bin_retention(&self, _days: u16) -> crate::Result<()> {
             unimplemented!()
         }
 
