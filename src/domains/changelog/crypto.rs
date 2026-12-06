@@ -10,7 +10,7 @@ use crate::domains::secrets::{MASTER_KEY_SECRET, Service as SecretsService};
 use crate::domains::users::decode_master_key;
 use crate::{ErrorContext as _, ErrorKind, Result};
 
-use super::models::Change;
+use super::models::{Change, Stamp};
 
 /// Length in bytes of an AES-256 key (DEK or KEK).
 const KEY_LEN: usize = 32;
@@ -28,9 +28,10 @@ const WRAPPED_KEY_LEN: usize = NONCE_LEN + KEY_LEN + TAG_LEN;
 /// The plaintext shape of a changelog event, MessagePack-serialized then
 /// encrypted as a whole. Mirrors [`super::ChangelogEvent`] minus `id`
 /// (assigned by the server, sent alongside the encrypted blob in the
-/// clear).
+/// clear). MessagePack-encoded positionally: never reorder its fields.
 #[derive(Deserialize)]
 struct EventPayload {
+    stamp: Stamp,
     subject_id: Uuid,
     change: Change,
 }
@@ -38,6 +39,7 @@ struct EventPayload {
 /// [`EventPayload`], borrowing its change to serialize it.
 #[derive(Serialize)]
 struct EventPayloadRef<'a> {
+    stamp: Stamp,
     subject_id: Uuid,
     change: &'a Change,
 }
@@ -141,7 +143,7 @@ fn aead_decrypt(key: &[u8; KEY_LEN], blob: &[u8]) -> Result<Zeroizing<Vec<u8>>> 
 /// used for document uploads before the documents service was folded into
 /// the changelog:
 ///
-/// 1. MessagePack-serializes `{subject_id, change}`.
+/// 1. MessagePack-serializes `{stamp, subject_id, change}`.
 /// 2. Generates a fresh, random DEK and encrypts the serialized bytes under
 ///    it (AES-256-GCM, random nonce).
 /// 3. Wraps the DEK itself under a KEK (AES-256-GCM), so only the wrapped
@@ -151,10 +153,15 @@ fn aead_decrypt(key: &[u8; KEY_LEN], blob: &[u8]) -> Result<Zeroizing<Vec<u8>>> 
 /// server's `changelog` table has no separate column for the DEK.
 pub(super) async fn encrypt_event(
     secrets: &dyn SecretsService,
+    stamp: Stamp,
     subject_id: Uuid,
     change: &Change,
 ) -> Result<Vec<u8>> {
-    let payload = EventPayloadRef { subject_id, change };
+    let payload = EventPayloadRef {
+        stamp,
+        subject_id,
+        change,
+    };
     // The plaintext event (a document's content, a script's credentials).
     let bytes =
         Zeroizing::new(rmp_serde::to_vec(&payload).context("failed to serialize changelog event")?);
@@ -175,9 +182,9 @@ pub(super) async fn encrypt_event(
     Ok(encrypted_content)
 }
 
-/// The plaintext fields of a decrypted changelog event: its `subject_id`
-/// and [`Change`].
-pub(super) type DecryptedEvent = (Uuid, Change);
+/// The plaintext fields of a decrypted changelog event: its writer's
+/// [`Stamp`], its `subject_id` and [`Change`].
+pub(super) type DecryptedEvent = (Stamp, Uuid, Change);
 
 /// Decrypts an `encrypted_content` blob produced by [`encrypt_event`].
 pub(super) async fn decrypt_event(
@@ -204,7 +211,7 @@ pub(super) async fn decrypt_event(
     let payload: EventPayload =
         rmp_serde::from_slice(&bytes).context("failed to deserialize changelog event")?;
 
-    Ok((payload.subject_id, payload.change))
+    Ok((payload.stamp, payload.subject_id, payload.change))
 }
 
 #[cfg(test)]
@@ -213,6 +220,12 @@ mod tests {
     use crate::domains::documents::FakeMetadata;
     use crate::domains::secrets::MockService as MockSecretsService;
     use crate::domains::users::encode_master_key;
+
+    /// The stamp events are encrypted with where it doesn't matter.
+    const STAMP: Stamp = Stamp {
+        writer_id: Uuid::from_u128(7),
+        seq: 3,
+    };
 
     /// A [`SecretsService`] fixture with a fixed raw master key set under
     /// [`MASTER_KEY_SECRET`], for exercising real KEK derivation
@@ -238,10 +251,12 @@ mod tests {
             metadata: FakeMetadata::new().build(),
         };
 
-        let encrypted = encrypt_event(&secrets, subject_id, &change).await.unwrap();
+        let encrypted = encrypt_event(&secrets, STAMP, subject_id, &change)
+            .await
+            .unwrap();
 
         let decrypted = decrypt_event(&secrets, &encrypted).await.unwrap();
-        assert_eq!(decrypted, (subject_id, change));
+        assert_eq!(decrypted, (STAMP, subject_id, change));
     }
 
     #[tokio::test]
@@ -249,12 +264,12 @@ mod tests {
         let secrets = secrets_with_master_key();
         let subject_id = Uuid::now_v7();
 
-        let encrypted = encrypt_event(&secrets, subject_id, &Change::DocumentDeleted)
+        let encrypted = encrypt_event(&secrets, STAMP, subject_id, &Change::DocumentDeleted)
             .await
             .unwrap();
 
         let decrypted = decrypt_event(&secrets, &encrypted).await.unwrap();
-        assert_eq!(decrypted, (subject_id, Change::DocumentDeleted));
+        assert_eq!(decrypted, (STAMP, subject_id, Change::DocumentDeleted));
     }
 
     #[tokio::test]
@@ -271,15 +286,16 @@ mod tests {
             name: "Facture.pdf".to_string(),
         };
 
-        let upload = encrypt_event(&secrets, Uuid::now_v7(), &upload)
+        let upload = encrypt_event(&secrets, STAMP, Uuid::now_v7(), &upload)
             .await
             .unwrap();
-        let rename = encrypt_event(&secrets, Uuid::now_v7(), &rename)
+        let rename = encrypt_event(&secrets, STAMP, Uuid::now_v7(), &rename)
             .await
             .unwrap();
 
-        // The wrapped DEK, nonce and tag, then the id, variant and name.
-        assert!(rename.len() < 160, "{} bytes", rename.len());
+        // The wrapped DEK, nonce and tag, then the stamp, id, variant and
+        // name.
+        assert!(rename.len() < 190, "{} bytes", rename.len());
         assert!(upload.len() > 2_000);
     }
 
@@ -287,7 +303,7 @@ mod tests {
     async fn decrypt_event_rejects_content_tampered_with_after_encryption() {
         let secrets = secrets_with_master_key();
         let subject_id = Uuid::now_v7();
-        let mut encrypted = encrypt_event(&secrets, subject_id, &Change::DocumentDeleted)
+        let mut encrypted = encrypt_event(&secrets, STAMP, subject_id, &Change::DocumentDeleted)
             .await
             .unwrap();
         let last = encrypted.len() - 1;
@@ -301,10 +317,12 @@ mod tests {
         let secrets = secrets_with_master_key();
         #[derive(Serialize)]
         struct Other {
+            stamp: Stamp,
             subject_id: Uuid,
             change: &'static str,
         }
         let bytes = rmp_serde::to_vec(&Other {
+            stamp: STAMP,
             subject_id: Uuid::now_v7(),
             change: "SaveFolder",
         })
@@ -349,7 +367,7 @@ mod tests {
             .returning(|_| Ok(None));
         let subject_id = Uuid::now_v7();
 
-        let err = encrypt_event(&secrets, subject_id, &Change::DocumentDeleted)
+        let err = encrypt_event(&secrets, STAMP, subject_id, &Change::DocumentDeleted)
             .await
             .unwrap_err();
 
