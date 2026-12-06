@@ -270,33 +270,26 @@ impl SyncProgress {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChangelogEvent {
     pub(super) id: Uuid,
-    /// Which device published it, and where in that device's events: see
-    /// [`Stamp`].
+    /// Which session published it, and where in that session's events:
+    /// see [`Stamp`].
     pub(super) stamp: Stamp,
     pub(super) subject_id: Uuid,
     pub(super) change: Change,
 }
 
-/// Where an event comes in its writer's own events: every device (each
-/// login on one, since logout wipes it) is a *writer* with a random id, and
-/// numbers the events it publishes 1, 2, 3… Encrypted with the event, so
-/// the server can neither forge nor alter it. A consumer applies a writer's
-/// events only in increasing `seq`: one at or below the last it applied
-/// from that writer is a replay (the server serving an event again), and
-/// skipped. Gaps are allowed: a send that failed, or an entry pruned.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Stamp {
-    pub(crate) writer_id: Uuid,
-    pub(crate) seq: u64,
-}
-
-/// This device's identity as a writer (see [`Stamp`]): its id, and the
-/// last seq it handed out, saved before the event carrying it is sent so a
-/// seq is never handed out twice.
+/// Where an event comes in its session's own events. Every session (a
+/// login on a device) numbers the events it publishes 1, 2, 3…: `seq` is
+/// encrypted with the event, so the server can neither forge nor alter it.
+/// `session_id` is the server's, which records the session each entry came
+/// from (never reusing a session id, and keeping it once the session is
+/// closed). A consumer applies a session's events only in increasing
+/// `seq`: one at or below the last it applied from that session is a
+/// replay (the server serving an event again), and skipped. Gaps are
+/// allowed: a send that failed, or an entry pruned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Writer {
-    pub(crate) id: Uuid,
-    pub(crate) last_seq: u64,
+pub(crate) struct Stamp {
+    pub(crate) session_id: Uuid,
+    pub(crate) seq: u64,
 }
 
 /// One consumed entry, as the local index compaction plans from keeps it:
@@ -371,7 +364,7 @@ impl FakeChangelogEvent {
             event: ChangelogEvent {
                 id: Uuid::now_v7(),
                 stamp: Stamp {
-                    writer_id: Uuid::now_v7(),
+                    session_id: Uuid::now_v7(),
                     seq: 1,
                 },
                 subject_id: Uuid::now_v7(),

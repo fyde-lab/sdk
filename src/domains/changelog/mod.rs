@@ -11,13 +11,16 @@
 //! so the new version refetches everything; a `ScriptUninstalled` deletes
 //! its sessions, cookies and reports too.
 //!
-//! Every device is a *writer* (a random id per login, kept in settings) that
-//! numbers the events it publishes 1, 2, 3…, encrypted with each (`Stamp`):
-//! `send` saves the seq before sending, under a lock, so this device's events
+//! The server names the session that recorded each entry (it never reuses a
+//! session id, and keeps it once the session is closed). Every session
+//! numbers the events it publishes 1, 2, 3…, encrypted with each (`Stamp`;
+//! the count lives in settings, wiped with the session at logout): `send`
+//! saves the seq before sending, under a lock, so this session's events
 //! reach the server in order and no seq is handed out twice. The consume job
-//! applies a writer's events in increasing seq only: one at or below the last
-//! applied from its writer is a replay (the server serving an event again)
-//! and skipped. Gaps are allowed (a failed send, an entry pruned), so a
+//! applies a session's events in increasing seq only: one at or below the
+//! last applied from its session is a replay (the server serving an event
+//! again) and skipped. An entry the server names no session for fails to
+//! decode. Gaps are allowed (a failed send, an entry pruned), so a
 //! dropped event goes unnoticed: the server is trusted to deliver every
 //! event, in order. Another account's event fails to decrypt.
 //!
