@@ -180,7 +180,10 @@ methods, used behind `Arc<dyn Service>`), `models.rs`, `service.rs` and adapters
 - **folders**: validated locally, published as events, applied by a deterministic conflict
   resolver.
 - **users**: OPAQUE (`opaque-ke`). Argon2id `finish_*` steps run on `spawn_blocking`. Includes
-  sessions and BIP39 recovery keys.
+  sessions and BIP39 recovery keys. `delete_account(password)` proves the password to the server
+  (`account_deletion.v1`, an OPAQUE exchange that opens no session), then wipes this device like
+  `logout`; a server refusal deletes nothing locally (`PERMISSION_DENIED` → `InvalidCredentials`,
+  `FAILED_PRECONDITION` → `AccountDeletionRefused`).
 - **secrets** (crate-private): OS credential store (`keyring-core`, only Linux tested), with an
   `insecure_secrets` table fallback only when `allow_insecure_storage` is passed. Android apps
   must call `Keyring.initializeNdkContext(context)` before `Client::init` (`system_language`

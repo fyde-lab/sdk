@@ -198,6 +198,10 @@ pub(super) fn user_message(code: ErrorCode, language: Language) -> &'static str 
             "Cet appareil ne connaît pas encore votre nom d'utilisateur. Déconnectez-vous puis reconnectez-vous pour changer votre mot de passe.",
         ),
         ErrorCode::NotSignedIn => ("Sign in first.", "Connectez-vous d'abord."),
+        ErrorCode::AccountDeletionRefused => (
+            "An administrator account can't be deleted from the app. Ask another administrator.",
+            "Un compte administrateur ne peut pas être supprimé depuis l'application. Demandez à un autre administrateur.",
+        ),
         ErrorCode::UnsupportedDocumentExtension => (
             "This file type isn't supported. Only PDF files can be added.",
             "Ce type de fichier n'est pas pris en charge. Seuls les fichiers PDF peuvent être ajoutés.",
