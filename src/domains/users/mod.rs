@@ -411,6 +411,22 @@ pub trait Service: Send + Sync {
     /// `new_password` isn't [`PasswordAnalysis::is_accepted`].
     async fn change_password(&self, old_password: &str, new_password: &str) -> Result<()>;
 
+    /// Deletes the account behind the current session, for good: the
+    /// server deletes everything it holds (the encrypted vault, sources'
+    /// installations, recovery key, every session), then this device is
+    /// wiped exactly as [`Service::logout`] wipes it. Other devices find out
+    /// at their next call (their session is gone, so they wipe themselves
+    /// too).
+    ///
+    /// `password` is proven to the server, not only checked locally: an
+    /// OPAQUE login exchange (`StartDeleteAccount`/`FinishDeleteAccount`)
+    /// that never opens a session. A wrong one fails with
+    /// [`crate::ErrorCode::InvalidCredentials`], an administrator account
+    /// with [`crate::ErrorCode::AccountDeletionRefused`], and no session on
+    /// this device with [`crate::ErrorCode::NotSignedIn`]. On any failure
+    /// nothing is deleted, on the server or here.
+    async fn delete_account(&self, password: &str) -> Result<()>;
+
     /// Generates a new recovery key for the signed-in account and returns
     /// it, for the UI to show the user once, to write down: 24 English
     /// BIP39 words separated by single spaces. It's never stored anywhere,

@@ -442,6 +442,17 @@ impl UsersClient {
     }
 }
 
+/// Reads what the server's refusal to delete an account means: a wrong
+/// password (`PERMISSION_DENIED`) or an administrator account
+/// (`FAILED_PRECONDITION`). Anything else passes through.
+fn deletion_refusal(err: Error) -> Error {
+    match err.code() {
+        ErrorCode::PermissionDenied => ErrorKind::InvalidCredentials.into(),
+        ErrorCode::FailedPrecondition => ErrorKind::AccountDeletionRefused.into(),
+        _ => err,
+    }
+}
+
 #[async_trait]
 impl Service for UsersClient {
     async fn create(
@@ -607,6 +618,67 @@ impl Service for UsersClient {
         }
 
         self.clear_local_state().await
+    }
+
+    async fn delete_account(&self, password: &str) -> Result<()> {
+        if !self
+            .sessions
+            .is_connected()
+            .await
+            .context("failed to check for an open session")?
+        {
+            return Err(ErrorKind::NotSignedIn.into());
+        }
+
+        let (login_state, opaque_request) = self
+            .opaque
+            .start_login(password)
+            .context("failed to start OPAQUE login")?;
+        let (deletion_id, opaque_response) = self
+            .grpc
+            .start_delete_account(&opaque_request)
+            .await
+            .map_err(deletion_refusal)
+            .context("failed to start deleting the account")?;
+
+        let opaque_upload = match self
+            .finish_login(login_state, password, opaque_response)
+            .await
+        {
+            Ok((upload, export_key)) => {
+                drop(export_key);
+                upload
+            }
+            Err(err) => {
+                // A wrong password fails here, before the server is told:
+                // close its pending exchange with a decoy (refused) rather
+                // than leave it until it expires.
+                let decoy = abandoned_login_finalization();
+                let finish = self.grpc.finish_delete_account(&deletion_id, &decoy);
+                if tokio::time::timeout(ABANDON_LOGIN_TIMEOUT, finish)
+                    .await
+                    .is_ok_and(|outcome| outcome.is_ok())
+                {
+                    tracing::warn!(
+                        "the server accepted an abandoned deletion's decoy finalization"
+                    );
+                }
+                return Err(err).context("failed to verify the password");
+            }
+        };
+
+        self.grpc
+            .finish_delete_account(&deletion_id, &opaque_upload)
+            .await
+            .map_err(deletion_refusal)
+            .context("failed to delete the account")?;
+
+        // Deleted on the server: this device's copy goes the way logout's
+        // does.
+        self.documents.stop_sync();
+        self.clear_local_state()
+            .await
+            .context("failed to clear the deleted account's local state")
     }
 
     async fn change_password(&self, old_password: &str, new_password: &str) -> Result<()> {
@@ -2734,6 +2806,167 @@ mod tests {
                 ))
             });
         opaque
+    }
+
+    /// An OPAQUE client for one `delete_account`, whose local finish
+    /// answers `password_ok`.
+    fn opaque_for_deletion(password_ok: bool) -> MockOpaqueClient {
+        let mut opaque = MockOpaqueClient::new();
+        opaque
+            .expect_start_login()
+            .withf(|password| password == "the password")
+            .times(1)
+            .returning(|_| Ok((fake_login_state(), b"the-request".to_vec())));
+        opaque
+            .expect_finish_login()
+            .withf(|_, password, response| {
+                password == "the password" && response == b"the-response"
+            })
+            .times(1)
+            .returning(move |_, _, _| {
+                if password_ok {
+                    Ok((b"the-upload".to_vec(), Zeroizing::new(vec![1; 64])))
+                } else {
+                    Err(ErrorKind::InvalidCredentials.into())
+                }
+            });
+        opaque
+    }
+
+    fn expect_deletion_started(grpc: &mut MockFydeClient) {
+        grpc.expect_start_delete_account()
+            .withf(|request| request == b"the-request")
+            .times(1)
+            .returning(|_| Ok(("a-deletion".to_string(), b"the-response".to_vec())));
+    }
+
+    /// A client for `delete_account` whose local state expects to be wiped
+    /// (`wiped`) or left alone.
+    fn deletion_client(
+        grpc: MockFydeClient,
+        opaque: MockOpaqueClient,
+        wiped: bool,
+    ) -> (UsersClient, Arc<RecordingDocuments>) {
+        let mut secrets = secrets_with_open_session();
+        let mut local_db = MockLocalDatabase::new();
+        let mut local_files = MockLocalFiles::new();
+        if wiped {
+            secrets.expect_clear().times(1).returning(|| Ok(()));
+            local_db.expect_wipe().times(1).returning(|| Ok(()));
+            local_files.expect_clear().times(1).returning(|| Ok(()));
+        }
+        let documents = Arc::new(RecordingDocuments::default());
+        let client = UsersClient::with_deps(
+            grpc,
+            opaque,
+            Arc::new(MockSettingsService::new()),
+            Arc::new(secrets),
+            Arc::new(local_db),
+            Arc::new(local_files),
+            documents.clone(),
+        );
+        let client = if wiped {
+            client
+                .with_embedding_cache(cleared_cache())
+                .with_mcp(stopped_mcp())
+        } else {
+            client
+        };
+        (client, documents)
+    }
+
+    #[tokio::test]
+    async fn delete_account_proves_the_password_then_wipes_this_device() {
+        let mut grpc = MockFydeClient::new();
+        expect_deletion_started(&mut grpc);
+        grpc.expect_finish_delete_account()
+            .withf(|id, upload| id == "a-deletion" && upload == b"the-upload")
+            .times(1)
+            .returning(|_, _| Ok(()));
+        let (client, documents) = deletion_client(grpc, opaque_for_deletion(true), true);
+
+        client.delete_account("the password").await.unwrap();
+
+        assert!(
+            documents
+                .stop_sync_called
+                .load(std::sync::atomic::Ordering::SeqCst)
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_account_with_a_wrong_password_closes_the_exchange_and_keeps_everything() {
+        let mut grpc = MockFydeClient::new();
+        expect_deletion_started(&mut grpc);
+        // The decoy closing the server's pending exchange, never the real
+        // upload: the password failed locally.
+        grpc.expect_finish_delete_account()
+            .withf(|id, upload| id == "a-deletion" && upload != b"the-upload")
+            .times(1)
+            .returning(|_, _| Err(tonic::Status::permission_denied("invalid password").into()));
+        let (client, documents) = deletion_client(grpc, opaque_for_deletion(false), false);
+
+        let err = client.delete_account("the password").await.unwrap_err();
+
+        assert_eq!(err.code(), ErrorCode::InvalidCredentials);
+        assert!(
+            !documents
+                .stop_sync_called
+                .load(std::sync::atomic::Ordering::SeqCst)
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_account_reads_the_servers_permission_denied_as_a_wrong_password() {
+        let mut grpc = MockFydeClient::new();
+        expect_deletion_started(&mut grpc);
+        grpc.expect_finish_delete_account()
+            .times(1)
+            .returning(|_, _| Err(tonic::Status::permission_denied("invalid password").into()));
+        let (client, _) = deletion_client(grpc, opaque_for_deletion(true), false);
+
+        let err = client.delete_account("the password").await.unwrap_err();
+
+        assert_eq!(err.code(), ErrorCode::InvalidCredentials);
+    }
+
+    #[tokio::test]
+    async fn delete_account_of_an_administrator_is_refused_before_any_password_is_checked() {
+        let mut opaque = MockOpaqueClient::new();
+        opaque
+            .expect_start_login()
+            .times(1)
+            .returning(|_| Ok((fake_login_state(), b"the-request".to_vec())));
+        // No `expect_finish_login()`: the refusal comes first.
+        let mut grpc = MockFydeClient::new();
+        grpc.expect_start_delete_account().times(1).returning(|_| {
+            Err(tonic::Status::failed_precondition("an admin account can't delete itself").into())
+        });
+        let (client, _) = deletion_client(grpc, opaque, false);
+
+        let err = client.delete_account("the password").await.unwrap_err();
+
+        assert_eq!(err.code(), ErrorCode::AccountDeletionRefused);
+    }
+
+    #[tokio::test]
+    async fn delete_account_needs_a_session_on_this_device() {
+        // No expectations on the OPAQUE client or the server: nothing runs.
+        let mut secrets = MockSecretsService::new();
+        secrets
+            .expect_get()
+            .withf(|key| key == SESSION_TOKEN_SECRET)
+            .returning(|_| Ok(None));
+        let client = client_with_deps(
+            MockFydeClient::new(),
+            MockOpaqueClient::new(),
+            MockSettingsService::new(),
+            secrets,
+        );
+
+        let err = client.delete_account("the password").await.unwrap_err();
+
+        assert_eq!(err.code(), ErrorCode::NotSignedIn);
     }
 
     #[tokio::test]

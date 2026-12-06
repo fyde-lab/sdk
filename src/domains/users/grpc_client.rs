@@ -17,6 +17,16 @@ mod proto {
     tonic::include_proto!("users.v1");
 }
 
+/// Generated bindings for `account_deletion/v1/account_deletion.proto`.
+mod deletion_proto {
+    tonic::include_proto!("account_deletion.v1");
+}
+
+use deletion_proto::{
+    FinishDeleteAccountRequest, StartDeleteAccountRequest,
+    account_deletion_service_client::AccountDeletionServiceClient as GeneratedDeletionClient,
+};
+
 use proto::{
     DeleteRecoveryKeyRequest, FinishChangePasswordRequest, FinishLoginRequest,
     FinishRecoveryRequest, FinishRegistrationRequest, GetRecoveryKeyStatusRequest,
@@ -211,6 +221,18 @@ pub(super) trait FydeClient: Send + Sync {
         encrypted_master_key: &[u8],
         device_name: &str,
     ) -> Result<(String, Role)>;
+
+    /// First step of deleting the account behind the currently
+    /// authenticated session: forwards a serialized OPAQUE
+    /// `CredentialRequest` derived from its password, and returns the
+    /// deletion's id and the server's serialized `CredentialResponse`.
+    async fn start_delete_account(&self, opaque_request: &[u8]) -> Result<(String, Vec<u8>)>;
+
+    /// Second and final step: sends the serialized OPAQUE
+    /// `CredentialFinalization` proving the password for `deletion_id`, and
+    /// the server deletes the account and everything it holds. The raw
+    /// gRPC outcome: what a refusal means is `service.rs`'s call.
+    async fn finish_delete_account(&self, deletion_id: &str, opaque_upload: &[u8]) -> Result<()>;
 }
 
 /// The production [`FydeClient`] implementation, backed by a tonic
@@ -249,6 +271,12 @@ impl GrpcClient {
     /// Returns a generated client wrapping the shared connection.
     fn client(&self) -> GeneratedUsersClient<Channel> {
         GeneratedUsersClient::new(self.channel.clone())
+    }
+
+    /// Returns a generated `account_deletion.v1` client on the same
+    /// connection.
+    fn deletion_client(&self) -> GeneratedDeletionClient<Channel> {
+        GeneratedDeletionClient::new(self.channel.clone())
     }
 }
 
@@ -581,6 +609,43 @@ impl FydeClient for GrpcClient {
             .into_inner();
 
         Ok((response.session_token, to_role(response.role)))
+    }
+
+    async fn start_delete_account(&self, opaque_request: &[u8]) -> Result<(String, Vec<u8>)> {
+        let request = self
+            .sessions
+            .authenticated_request(StartDeleteAccountRequest {
+                opaque_request: opaque_request.to_vec(),
+            })
+            .await
+            .context("failed to authenticate the StartDeleteAccount request")?;
+
+        let response = self
+            .sessions
+            .check_response(self.deletion_client().start_delete_account(request).await)
+            .await
+            .context("failed to start deleting the account")?
+            .into_inner();
+
+        Ok((response.deletion_id, response.opaque_response))
+    }
+
+    async fn finish_delete_account(&self, deletion_id: &str, opaque_upload: &[u8]) -> Result<()> {
+        let request = self
+            .sessions
+            .authenticated_request(FinishDeleteAccountRequest {
+                deletion_id: deletion_id.to_string(),
+                opaque_upload: opaque_upload.to_vec(),
+            })
+            .await
+            .context("failed to authenticate the FinishDeleteAccount request")?;
+
+        self.sessions
+            .check_response(self.deletion_client().finish_delete_account(request).await)
+            .await
+            .context("failed to delete the account")?;
+
+        Ok(())
     }
 }
 
