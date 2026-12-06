@@ -106,7 +106,8 @@ pub enum FolderContents {
     /// Its subfolders and documents move up to its parent (to the root,
     /// À classer for documents, for a top-level folder).
     Keep,
-    /// Its subfolders, and every document below it, are deleted too.
+    /// Its subfolders are deleted too, and every document below it goes
+    /// to the bin (restored, one lands in À classer).
     Delete,
 }
 

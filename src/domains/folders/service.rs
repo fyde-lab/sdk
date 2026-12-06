@@ -234,7 +234,12 @@ impl<S: Storage, D: DocumentStorage> Applier for FolderApplier<S, D> {
         self.save_resolved(&folders, folder).await
     }
 
-    async fn apply_delete(&self, id: Uuid, contents: FolderContents) -> Result<()> {
+    async fn apply_delete(
+        &self,
+        id: Uuid,
+        contents: FolderContents,
+        trashed_at: i64,
+    ) -> Result<()> {
         let folders = self.folders().await?;
         let Some(folder) = folders.iter().find(|folder| folder.id == id) else {
             return Ok(());
@@ -245,9 +250,11 @@ impl<S: Storage, D: DocumentStorage> Applier for FolderApplier<S, D> {
                 let mut delete = descendants(&folders, id);
                 delete.push(id);
                 self.documents
-                    .delete_folder_documents(&delete)
+                    .trash_folder_documents(&delete, trashed_at)
                     .await
-                    .with_context(|| format!("failed to delete the documents of folder {id}"))?;
+                    .with_context(|| {
+                        format!("failed to put the documents of folder {id} in the bin")
+                    })?;
                 (Vec::new(), delete)
             }
             FolderContents::Keep => {
@@ -1293,7 +1300,7 @@ mod tests {
         );
 
         client
-            .apply_delete(deleted.id, FolderContents::Keep)
+            .apply_delete(deleted.id, FolderContents::Keep, 100)
             .await
             .unwrap();
     }
@@ -1319,7 +1326,7 @@ mod tests {
         );
 
         client
-            .apply_delete(deleted.id, FolderContents::Keep)
+            .apply_delete(deleted.id, FolderContents::Keep, 100)
             .await
             .unwrap();
     }
@@ -1352,13 +1359,13 @@ mod tests {
         );
 
         client
-            .apply_delete(deleted.id, FolderContents::Keep)
+            .apply_delete(deleted.id, FolderContents::Keep, 100)
             .await
             .unwrap();
     }
 
     #[tokio::test]
-    async fn apply_delete_with_contents_removes_every_descendant() {
+    async fn apply_delete_with_contents_removes_every_descendant_and_trashes_their_documents() {
         let deleted = FakeFolder::new().build();
         let child = FakeFolder::new().with_parent(deleted.id).build();
         let grandchild = FakeFolder::new().with_parent(child.id).build();
@@ -1374,12 +1381,13 @@ mod tests {
         let mut documents = MockDocumentStorage::new();
         let expected_documents = expected.clone();
         documents
-            .expect_delete_folder_documents()
-            .withf(move |folders| {
+            .expect_trash_folder_documents()
+            .withf(move |folders, trashed_at| {
                 folders.iter().copied().collect::<HashSet<_>>() == expected_documents
+                    && *trashed_at == 100
             })
             .times(1)
-            .returning(|_| Ok(()));
+            .returning(|_, _| Ok(()));
         storage
             .expect_apply()
             .withf(move |save, delete| {
@@ -1390,7 +1398,7 @@ mod tests {
         let client = applier_with_documents(storage, documents);
 
         client
-            .apply_delete(deleted.id, FolderContents::Delete)
+            .apply_delete(deleted.id, FolderContents::Delete, 100)
             .await
             .unwrap();
     }
@@ -1400,7 +1408,7 @@ mod tests {
         let client = applier(storage_with(Vec::new()));
 
         client
-            .apply_delete(Uuid::now_v7(), FolderContents::Keep)
+            .apply_delete(Uuid::now_v7(), FolderContents::Keep, 100)
             .await
             .unwrap();
     }
