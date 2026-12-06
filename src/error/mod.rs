@@ -184,6 +184,9 @@ macro_rules! for_each_error_code {
             InvalidFolderAppearance = 4020,
             /// No such document (it may not have synced to this device yet).
             DocumentNotFound = 4021,
+            /// How long documents stay in the bin was set outside 1 to 365
+            /// days.
+            InvalidBinRetention = 4022,
             /// No such script.
             ScriptNotFound = 5001,
             /// A script was run without one of its required parameters.
@@ -373,6 +376,8 @@ pub(crate) enum ErrorKind {
     FolderNotFound(uuid::Uuid),
     #[error("document {0} not found")]
     DocumentNotFound(uuid::Uuid),
+    #[error("invalid bin retention: {0} days")]
+    InvalidBinRetention(u16),
     #[error("invalid folder move: {0}")]
     InvalidFolderMove(String),
     #[error("invalid folder appearance: {0}")]
@@ -494,6 +499,7 @@ impl ErrorKind {
             ErrorKind::InvalidChangelogEvent(_) => ErrorCode::InvalidChangelogEvent,
             ErrorKind::InvalidDocumentType(_) => ErrorCode::InvalidDocumentType,
             ErrorKind::DocumentNotFound(_) => ErrorCode::DocumentNotFound,
+            ErrorKind::InvalidBinRetention(_) => ErrorCode::InvalidBinRetention,
             ErrorKind::InvalidFolderName(_) => ErrorCode::InvalidFolderName,
             ErrorKind::FolderNameTaken(_) => ErrorCode::FolderNameTaken,
             ErrorKind::FolderNotFound(_) => ErrorCode::FolderNotFound,

@@ -14,7 +14,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{DocumentSearch, DocumentText, DocumentUpdate, FolderChange, Tools, UploadInput};
-use crate::domains::documents::{Attribute, DocumentType, Metadata, SearchOrder, SimilarDocument};
+use crate::domains::documents::{
+    Attribute, DocumentType, Metadata, SearchOrder, SimilarDocument, TrashedDocument,
+};
 use crate::domains::folders::{Folder, FolderColor, FolderIcon};
 
 /// What the server tells MCP clients about itself and how to use it.
@@ -23,7 +25,9 @@ payslips, tax notices, contracts, ...). These tools read the vault as synced to 
 find documents with search_documents, then read their text with read_document. Documents are \
 filed in nested folders (list_folders). Every change you make (uploading, renaming, moving, \
 creating folders) is published to all the user's devices and shows up in search results once \
-synced back, usually within seconds. Nothing can be deleted through these tools.";
+synced back, usually within seconds. Nothing can be deleted for good through these tools: \
+move_to_bin puts a document in the user's bin, where it's left out of every search, until \
+restored (restore_from_bin) or deleted once it has been there longer than the user chose.";
 
 /// The MCP handler serving [`Tools`]: one per MCP session.
 #[derive(Clone)]
@@ -316,6 +320,31 @@ struct SimilarResult {
 #[derive(Debug, Serialize, JsonSchema)]
 struct SimilarResults {
     documents: Vec<SimilarResult>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct BinEntry {
+    document: DocumentSummary,
+    /// When it went to the bin, as a Unix timestamp in seconds.
+    trashed_at: i64,
+    /// When it's deleted for good, as a Unix timestamp in seconds, unless
+    /// restored first.
+    deleted_at: i64,
+}
+
+impl From<TrashedDocument> for BinEntry {
+    fn from(trashed: TrashedDocument) -> Self {
+        Self {
+            document: trashed.metadata.into(),
+            trashed_at: trashed.trashed_at,
+            deleted_at: trashed.deleted_at,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct BinList {
+    documents: Vec<BinEntry>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -613,6 +642,65 @@ impl McpHandler {
             .map(|()| published("Folder moved"))
             .map_err(|err| failure("move_folder", err))
     }
+
+    /// Moves a document to the user's bin: it's left out of every search
+    /// and listing, and deleted for good once it has been there as long as
+    /// the user chose (30 days unless they changed it), unless restored
+    /// first (`restore_from_bin`). Ask the user before using it.
+    #[tool(annotations(
+        read_only_hint = false,
+        destructive_hint = true,
+        idempotent_hint = true
+    ))]
+    async fn move_to_bin(
+        &self,
+        Parameters(params): Parameters<DocumentParams>,
+    ) -> Result<String, String> {
+        called("move_to_bin");
+        self.tools
+            .move_to_bin(params.id)
+            .await
+            .map(|days| {
+                published(&format!(
+                    "Document moved to the bin, restorable for {days} days"
+                ))
+            })
+            .map_err(|err| failure("move_to_bin", err))
+    }
+
+    /// Lists the documents in the user's bin, most recently trashed first,
+    /// with when each is deleted for good.
+    #[tool(annotations(read_only_hint = true))]
+    async fn list_bin(&self) -> Result<Json<BinList>, String> {
+        called("list_bin");
+        let documents = self
+            .tools
+            .bin()
+            .await
+            .map_err(|err| failure("list_bin", err))?;
+        Ok(Json(BinList {
+            documents: documents.into_iter().map(Into::into).collect(),
+        }))
+    }
+
+    /// Takes a document out of the bin, back into the folder it was in (to
+    /// the root, "À classer", if that folder was deleted meanwhile).
+    #[tool(annotations(
+        read_only_hint = false,
+        destructive_hint = false,
+        idempotent_hint = true
+    ))]
+    async fn restore_from_bin(
+        &self,
+        Parameters(params): Parameters<DocumentParams>,
+    ) -> Result<String, String> {
+        called("restore_from_bin");
+        self.tools
+            .restore_from_bin(params.id)
+            .await
+            .map(|()| published("Document restored from the bin"))
+            .map_err(|err| failure("restore_from_bin", err))
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -659,10 +747,13 @@ mod tests {
                 "create_folder",
                 "find_similar_documents",
                 "get_document_thumbnail",
+                "list_bin",
                 "list_folders",
                 "move_document",
                 "move_folder",
+                "move_to_bin",
                 "read_document",
+                "restore_from_bin",
                 "search_documents",
                 "update_document",
                 "update_folder",
@@ -964,6 +1055,80 @@ mod tests {
                 id,
                 folder_id: None,
             }))
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn only_move_to_bin_is_destructive() {
+        let destructive: Vec<_> = McpHandler::tool_router()
+            .list_all()
+            .into_iter()
+            .filter(|tool| {
+                tool.annotations
+                    .as_ref()
+                    .and_then(|annotations| annotations.destructive_hint)
+                    == Some(true)
+            })
+            .map(|tool| tool.name.to_string())
+            .collect();
+
+        assert_eq!(destructive, ["move_to_bin"]);
+    }
+
+    #[tokio::test]
+    async fn move_to_bin_says_how_long_the_document_can_be_restored_for() {
+        let id = Uuid::now_v7();
+        let mut tools = MockTools::new();
+        tools
+            .expect_move_to_bin()
+            .with(eq(id))
+            .times(1)
+            .return_once(|_| Ok(30));
+
+        let answer = handler(tools)
+            .move_to_bin(Parameters(DocumentParams { id }))
+            .await
+            .unwrap();
+
+        assert!(answer.contains("restorable for 30 days"), "{answer}");
+    }
+
+    #[tokio::test]
+    async fn list_bin_returns_each_document_with_its_dates() {
+        let metadata = FakeMetadata::new().build();
+        let id = metadata.id;
+        let trashed = crate::domains::documents::FakeTrashedDocument::new()
+            .with_metadata(metadata)
+            .with_trashed_at(100)
+            .with_deleted_at(200)
+            .build();
+        let mut tools = MockTools::new();
+        tools
+            .expect_bin()
+            .times(1)
+            .return_once(move || Ok(vec![trashed]));
+
+        let Json(list) = handler(tools).list_bin().await.unwrap();
+
+        assert_eq!(list.documents.len(), 1);
+        assert_eq!(list.documents[0].document.id, id);
+        assert_eq!(list.documents[0].trashed_at, 100);
+        assert_eq!(list.documents[0].deleted_at, 200);
+    }
+
+    #[tokio::test]
+    async fn restore_from_bin_restores_the_document() {
+        let id = Uuid::now_v7();
+        let mut tools = MockTools::new();
+        tools
+            .expect_restore_from_bin()
+            .with(eq(id))
+            .times(1)
+            .return_once(|_| Ok(()));
+
+        handler(tools)
+            .restore_from_bin(Parameters(DocumentParams { id }))
             .await
             .unwrap();
     }

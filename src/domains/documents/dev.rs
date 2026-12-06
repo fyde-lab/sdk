@@ -7,8 +7,9 @@ use uuid::Uuid;
 use crate::{ErrorCode, ErrorContext as _, Result};
 
 use super::{
-    Document, Metadata, SearchFacets, SearchFilters, SearchQuery, Service, SimilarDocument,
-    SyncProgress, Thumbnail, UploadRequest, UploadSource,
+    DEFAULT_BIN_RETENTION_DAYS, Document, Metadata, SearchFacets, SearchFilters, SearchQuery,
+    Service, SimilarDocument, SyncProgress, Thumbnail, TrashedDocument, UploadRequest,
+    UploadSource,
 };
 
 /// A [`Service`] implementation for standalone/dev use (see
@@ -129,7 +130,31 @@ impl Service for DevDocumentsClient {
         Ok(())
     }
 
-    async fn delete(&self, _id: Uuid) -> Result<()> {
+    async fn trash(&self, _id: Uuid) -> Result<()> {
+        Ok(())
+    }
+
+    async fn restore(&self, _id: Uuid) -> Result<()> {
+        Ok(())
+    }
+
+    async fn list_bin(&self) -> Result<Vec<TrashedDocument>> {
+        Ok(Vec::new())
+    }
+
+    async fn delete_permanently(&self, _id: Uuid) -> Result<()> {
+        Ok(())
+    }
+
+    async fn empty_bin(&self) -> Result<u32> {
+        Ok(0)
+    }
+
+    async fn bin_retention(&self) -> Result<u16> {
+        Ok(DEFAULT_BIN_RETENTION_DAYS)
+    }
+
+    async fn set_bin_retention(&self, _days: u16) -> Result<()> {
         Ok(())
     }
 

@@ -91,7 +91,8 @@ encrypts/decrypts, storage adapters (`storage_sqlite.rs`, `SqliteClient`) only r
   exactly). The SDK writes no header values itself.
 - The local MCP server (`domains/mcp`) serves plaintext: it listens on `127.0.0.1` only, every
   request needs its bearer token, and `Host`/`Origin` are checked (DNS rebinding, web pages). Never
-  loosen one of these, nor add a tool that deletes without asking.
+  loosen one of these, nor add a tool that deletes for good: `move_to_bin` is the only
+  destructive tool (`destructive_hint`, so MCP clients ask first).
 - Never write to `documents_fts` (triggers maintain it). A new virtual table must support
   `'delete-all'` so `SqliteClient::wipe` can clear it.
 
@@ -163,6 +164,13 @@ methods, used behind `Arc<dyn Service>`), `models.rs`, `service.rs` and adapters
   on consumption. The transcript and attributes travel in the event; embeddings never do.
   `upload` refuses as `DuplicateDocument`, before reading it, content already cached here or still
   in flight (under way, or published and not consumed yet: `UploadsInFlight`).
+  The bin: `trash`/`restore` publish `DocumentTrashed`/`DocumentRestored`, applied as
+  `documents.trashed_at` (the event id's time, never the device's clock). Every storage query but
+  `get`, `list_trashed` and the duplicate check filters on `trashed_at IS NULL`: a new one must
+  too. The account's retention (`BinRetentionChanged`, 1–365 days, default 30) applies to what's
+  already there; the purge job (`start_bin_purge_job`, not a `BackgroundJobs` switch) publishes
+  `DocumentDeleted` for what's past it, only while sync is caught up. Deleting for good
+  (`delete_permanently`, `empty_bin`) never frees the server's copy of the upload.
 - **changelog** (crate-private): blind relay of encrypted events. The consume job materializes
   every other domain's state, checking the `previous_id` chain and recording applied events.
 - **folders**: validated locally, published as events, applied by a deterministic conflict
@@ -212,7 +220,8 @@ methods, used behind `Arc<dyn Service>`), `models.rs`, `service.rs` and adapters
   then enables and installs each account, going on past a refusal. The file never reaches the
   server; its format is a wire format: never break version 1, bump the version instead.
 - **mcp**: the local MCP server (`rmcp` Streamable HTTP on `axum`) letting AI assistants on the
-  device search, read, organize and upload documents (`tools.rs`; no tool deletes). Enabled via
+  device search, read, organize and upload documents (`tools.rs`; no tool deletes for good:
+  `move_to_bin`, `list_bin` and `restore_from_bin` handle the bin). Enabled via
   `Client::mcp().enable(port)` (needs a session); the port is a setting, the bearer token a
   secret, and `Client::init` starts it again (`Lifecycle::resume`, never failing init).
   `users`' `clear_local_state` shuts it down first. `http_server.rs` binds `127.0.0.1` only,

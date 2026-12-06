@@ -8,11 +8,26 @@
 //! (`extraction`) and publishes an encrypted `DocumentUploaded`. None of these
 //! steps but the transcript's parsing fails the upload, and none ever runs on
 //! consumption. The document reaches the local cache only when the sync job
-//! consumes it back. `delete` only publishes a `Deleted` (id only, no local
-//! check, so an unsynced upload can be deleted); consuming it removes the
-//! cached document through [`Indexer::delete_document`], a no-op if it isn't
-//! cached. `move_document`/`update_metadata` refuse a folder not synced here
-//! (`FolderNotFound`).
+//! consumes it back. `delete_permanently` only publishes a `Deleted` (id
+//! only, no local check, so an unsynced upload can be deleted); consuming it
+//! removes the cached document through [`Indexer::delete_document`], a no-op
+//! if it isn't cached. `move_document`/`update_metadata` refuse a folder not
+//! synced here (`FolderNotFound`).
+//!
+//! **Bin.** `trash`/`restore` only publish `DocumentTrashed`/
+//! `DocumentRestored` (id only, no local check); consuming them sets or
+//! clears `documents.trashed_at`, as of the event's id's time (the server's
+//! clock, the same on every device). Every read but `get`, `thumbnail` and
+//! `list_bin` leaves a document in the bin out (storage's queries filter on
+//! `trashed_at`), and so does the upload's folder guess; the duplicate check
+//! doesn't. The retention is the account's (`BinRetentionChanged`, saved in
+//! `bin_settings`, else [`DEFAULT_BIN_RETENTION_DAYS`]), applying to what's
+//! already in the bin. The purge job (`start_bin_purge_job`) publishes a
+//! `DocumentDeleted` for each document past it, only while sync is caught
+//! up, so a restore or a retention change from another device is applied
+//! first; several devices doing it at once only publish duplicate deletions,
+//! no-ops once consumed. Deleting for good never frees the server's copy of
+//! the upload.
 //!
 //! **Placement.** A document's place is `Metadata::folder_id` (`None` = the
 //! root; a folder deleted meanwhile counts as the root too). `upload` takes an
@@ -81,10 +96,11 @@ pub(crate) use models::FakeSearchFacets;
 pub(crate) use models::{CachedEmbeddings, ChunkEmbedding, DocumentEmbeddings, EmbeddingKey};
 pub use models::{
     Document, DocumentType, FacetCount, FolderFilter, Metadata, SearchFacets, SearchFilters,
-    SearchOrder, SearchQuery, SimilarDocument, Thumbnail, UploadRequest, UploadSource,
+    SearchOrder, SearchQuery, SimilarDocument, Thumbnail, TrashedDocument, UploadRequest,
+    UploadSource,
 };
 #[cfg(any(test, feature = "testing"))]
-pub use models::{FakeDocument, FakeMetadata};
+pub use models::{FakeDocument, FakeMetadata, FakeTrashedDocument};
 #[cfg(test)]
 pub(crate) use service::DocumentIndexer;
 #[cfg(test)]
@@ -112,6 +128,13 @@ pub const DEFAULT_SIMILAR_MIN_CONFIDENCE: f32 = 0.25;
 /// The side, in pixels, of the square every [`Thumbnail`] fits within: an A4
 /// page is drawn 362 x 512, about 44 dpi. Scale it down to show it smaller.
 pub const THUMBNAIL_SIDE: u32 = 512;
+
+/// How many days a document stays in the bin (see [`Service::trash`])
+/// until the account sets another retention.
+pub const DEFAULT_BIN_RETENTION_DAYS: u16 = 30;
+
+/// The longest [`Service::set_bin_retention`] accepts, in days.
+pub const MAX_BIN_RETENTION_DAYS: u16 = 365;
 
 /// Uploads documents by publishing them as encrypted changelog events, and
 /// reads back documents materialized locally from consumed events (see
@@ -258,16 +281,61 @@ pub trait Service: Send + Sync {
     /// publishes nothing.
     async fn move_document(&self, id: Uuid, folder_id: Option<Uuid>) -> Result<()>;
 
-    /// Publishes a `DocumentDeleted` changelog event for the document `id`. Like
-    /// [`Self::upload`]'s, its effect is local only once the sync job
-    /// consumes it back (on this device as on every other): the document
-    /// then disappears from local storage, embeddings and search index
-    /// included, and `on_document_change` gets the event. Doesn't check that
-    /// `id` is cached, so a document uploaded but not synced yet can be
-    /// deleted too; deleting an unknown or already deleted document is a
-    /// no-op once consumed. A deleted document's content can be uploaded
-    /// again afterwards.
-    async fn delete(&self, id: Uuid) -> Result<()>;
+    /// Puts the document `id` in the bin, publishing a `DocumentTrashed`
+    /// changelog event. Like [`Self::upload`]'s, its effect is local only
+    /// once the sync job consumes it back (on this device as on every
+    /// other): the document then leaves [`Self::list`], [`Self::search`],
+    /// [`Self::search_facets`] and [`Self::similar`] (and no upload is filed
+    /// by comparing it), and shows in [`Self::list_bin`] instead, as of the
+    /// event's time, until [`Self::restore`]d or deleted for good once it
+    /// has been there longer than [`Self::bin_retention`]. [`Self::get`]
+    /// still reads it, and its content still counts as uploaded
+    /// ([`crate::ErrorCode::DuplicateDocument`]). Doesn't check that `id` is
+    /// cached, so a document uploaded but not synced yet can be trashed
+    /// too; trashing an unknown document, or one already in the bin, is a
+    /// no-op once consumed (one keeps the time it went there).
+    async fn trash(&self, id: Uuid) -> Result<()>;
+
+    /// Takes the document `id` out of the bin, publishing a
+    /// `DocumentRestored` changelog event: once consumed, it's back where it
+    /// was (in À classer if its folder was deleted meanwhile). Restoring an
+    /// unknown document, or one not in the bin, is a no-op once consumed.
+    async fn restore(&self, id: Uuid) -> Result<()>;
+
+    /// The documents in the bin synced here (see [`Self::trash`]), most
+    /// recently trashed first, each with when it's deleted for good. Never
+    /// loads their content.
+    async fn list_bin(&self) -> Result<Vec<TrashedDocument>>;
+
+    /// Deletes the document `id` for good, publishing a `DocumentDeleted`
+    /// changelog event, whether or not it's in the bin. Once consumed (on
+    /// every device), the document disappears from local storage,
+    /// embeddings and search index included, and `on_document_change` gets
+    /// the event. Doesn't check that `id` is cached; deleting an unknown or
+    /// already deleted document is a no-op once consumed. A deleted
+    /// document's content can be uploaded again afterwards. Its encrypted
+    /// upload stays on the server, still counted in the account's size.
+    async fn delete_permanently(&self, id: Uuid) -> Result<()>;
+
+    /// Deletes for good (see [`Self::delete_permanently`]) every document
+    /// in the bin synced here, one `DocumentDeleted` event each, returning
+    /// how many. One that fails to publish fails the call, those before it
+    /// staying deleted and those after it staying in the bin. One trashed
+    /// on another device but not synced here yet stays in the bin.
+    async fn empty_bin(&self) -> Result<u32>;
+
+    /// How many days a document stays in the bin before it's deleted for
+    /// good: the account's, as last set by [`Self::set_bin_retention`] on any
+    /// device and synced here, else [`DEFAULT_BIN_RETENTION_DAYS`].
+    async fn bin_retention(&self) -> Result<u16>;
+
+    /// Sets how many days documents stay in the bin for the whole account,
+    /// publishing a `BinRetentionChanged` changelog event (nothing if it
+    /// already is `days`). Once consumed it applies to every document
+    /// already in the bin too: one there for longer is deleted for good
+    /// at once. Fails with [`crate::ErrorCode::InvalidBinRetention`] outside
+    /// 1 to [`MAX_BIN_RETENTION_DAYS`].
+    async fn set_bin_retention(&self, days: u16) -> Result<()>;
 
     /// Starts a background job that streams and decrypts every changelog
     /// event since the last consumed id, oldest first (replaying persisted
@@ -460,6 +528,20 @@ pub(crate) use service::ThumbnailJob;
 /// returned [`ThumbnailJob`] stops it.
 pub(crate) fn start_thumbnail_job(pool: SqlitePool, wake: Arc<ThumbnailWake>) -> ThumbnailJob {
     service::start_thumbnail_job(storage_sqlite::SqliteStorage::new(pool), wake)
+}
+
+pub(crate) use service::BinPurgeJob;
+
+/// Starts deleting for good, in the background, the documents cached in the
+/// database behind `pool` that have been in the bin longer than the
+/// account's retention, publishing each deletion through `changelog` while
+/// its sync is caught up (see [`Service::trash`]). Dropping the returned
+/// [`BinPurgeJob`] stops it.
+pub(crate) fn start_bin_purge_job(
+    pool: SqlitePool,
+    changelog: Arc<dyn changelog::Service>,
+) -> BinPurgeJob {
+    service::start_bin_purge_job(storage_sqlite::SqliteStorage::new(pool), changelog)
 }
 
 /// Initializes the documents service: publishes new documents through the

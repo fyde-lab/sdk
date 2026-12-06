@@ -35,9 +35,9 @@ pub(crate) enum StoredThumbnail {
 /// Implementations are injected into [`super::service::DocumentsClient`]
 /// (to read cached documents back), [`super::service::DocumentIndexer`] (to
 /// cache documents materialized from consumed events),
-/// `changelog::ChangelogClient` (to spot duplicates) and `folders`'
-/// `FolderApplier` (to move or delete a deleted folder's documents) at
-/// construction.
+/// `changelog::ChangelogClient` (to spot duplicates and apply the bin's
+/// events) and `folders`' `FolderApplier` (to move a deleted folder's
+/// documents, or put them in the bin) at construction.
 #[cfg_attr(test, automock)]
 #[async_trait]
 pub(crate) trait Storage: Send + Sync {
@@ -175,9 +175,34 @@ pub(crate) trait Storage: Send + Sync {
     /// for the root), locally only.
     async fn move_folder_documents(&self, folders: &[Uuid], to: Option<Uuid>) -> Result<()>;
 
-    /// Deletes every document directly in one of `folders`, with their
-    /// embeddings, locally only.
-    async fn delete_folder_documents(&self, folders: &[Uuid]) -> Result<()>;
+    /// Puts every document directly in one of `folders` that isn't in the
+    /// bin yet in it, as of `trashed_at` (Unix seconds), locally only.
+    async fn trash_folder_documents(&self, folders: &[Uuid], trashed_at: i64) -> Result<()>;
+
+    /// Puts the document `id` in the bin as of `trashed_at` (Unix seconds).
+    /// Does nothing if there's none, or it's in the bin already (it keeps
+    /// the time it went there).
+    async fn trash_document(&self, id: Uuid, trashed_at: i64) -> Result<()>;
+
+    /// Takes the document `id` out of the bin. Does nothing if there's none,
+    /// or it isn't in the bin.
+    async fn restore_document(&self, id: Uuid) -> Result<()>;
+
+    /// The metadata of every document in the bin, each with the time it
+    /// went there, most recently trashed first (ties by id). Never loads
+    /// their content.
+    async fn list_trashed(&self) -> Result<Vec<(Metadata, i64)>>;
+
+    /// The ids of the documents that went to the bin at or before `cutoff`
+    /// (Unix seconds), oldest first.
+    async fn trashed_before(&self, cutoff: i64) -> Result<Vec<Uuid>>;
+
+    /// How many days documents stay in the bin, as last set by
+    /// [`Self::set_bin_retention`], or `None` if it never was.
+    async fn bin_retention(&self) -> Result<Option<u16>>;
+
+    /// Saves how many days documents stay in the bin.
+    async fn set_bin_retention(&self, days: u16) -> Result<()>;
 
     /// The ids of at most `limit` documents previously saved locally by
     /// [`Self::save_document`] with no thumbnail stored by

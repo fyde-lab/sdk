@@ -80,7 +80,8 @@ pub trait Service: Send + Sync {
     async fn move_folder(&self, id: Uuid, parent_id: Option<Uuid>) -> Result<()>;
 
     /// Deletes a folder, keeping what it holds (moved up to its parent) or
-    /// deleting it too (see [`FolderContents`]).
+    /// deleting its subfolders too and putting every document below it in
+    /// the bin (see [`FolderContents`]).
     async fn delete(&self, id: Uuid, contents: FolderContents) -> Result<()>;
 }
 
@@ -104,10 +105,12 @@ pub(crate) trait Applier: Send + Sync {
 
     /// Deletes folder `id` as a `FolderDeleted` event says: moving its
     /// subfolders and documents up to its parent, or deleting every folder
-    /// below it and every document in them, on this device only (every
-    /// device applies the same event). A folder that isn't there is
+    /// below it and putting every document in them in the bin as of
+    /// `trashed_at` (the event's time, in Unix seconds), on this device only
+    /// (every device applies the same event). A folder that isn't there is
     /// ignored.
-    async fn apply_delete(&self, id: Uuid, contents: FolderContents) -> Result<()>;
+    async fn apply_delete(&self, id: Uuid, contents: FolderContents, trashed_at: i64)
+    -> Result<()>;
 }
 
 /// The folders service and applier, over the local database `pool` the

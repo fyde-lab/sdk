@@ -12,7 +12,8 @@ use super::{
 };
 use crate::domains::documents::{
     DEFAULT_SIMILAR_MIN_CONFIDENCE, FolderFilter, Metadata, SearchFilters, SearchQuery,
-    Service as DocumentsService, SimilarDocument, Thumbnail, UploadRequest, UploadSource,
+    Service as DocumentsService, SimilarDocument, Thumbnail, TrashedDocument, UploadRequest,
+    UploadSource,
 };
 use crate::domains::folders::{
     CreateFolderRequest, Folder, FolderAppearance, FolderColor, FolderIcon,
@@ -422,6 +423,31 @@ impl Tools for VaultTools {
             .move_document(id, folder_id)
             .await
             .with_context(|| format!("failed to move document {id}"))
+    }
+
+    async fn move_to_bin(&self, id: Uuid) -> Result<u16> {
+        self.documents
+            .trash(id)
+            .await
+            .with_context(|| format!("failed to put document {id} in the bin"))?;
+        self.documents
+            .bin_retention()
+            .await
+            .context("failed to read how long documents stay in the bin")
+    }
+
+    async fn bin(&self) -> Result<Vec<TrashedDocument>> {
+        self.documents
+            .list_bin()
+            .await
+            .context("failed to list the bin")
+    }
+
+    async fn restore_from_bin(&self, id: Uuid) -> Result<()> {
+        self.documents
+            .restore(id)
+            .await
+            .with_context(|| format!("failed to restore document {id} from the bin"))
     }
 
     async fn create_folder(&self, folder: FolderChange) -> Result<Folder> {
@@ -1513,5 +1539,68 @@ mod tests {
             .unwrap_err();
 
         assert_eq!(err.code(), ErrorCode::FolderNotFound);
+    }
+
+    #[tokio::test]
+    async fn move_to_bin_trashes_the_document_and_says_for_how_long_it_stays() {
+        let id = Uuid::now_v7();
+        let mut documents = MockDocuments::new();
+        documents
+            .expect_trash()
+            .with(eq(id))
+            .times(1)
+            .return_once(|_| Ok(()));
+        documents
+            .expect_bin_retention()
+            .times(1)
+            .return_once(|| Ok(7));
+        // Never deletes for good.
+        documents.expect_delete_permanently().never();
+        documents.expect_empty_bin().never();
+        let tools = tools(documents, MockFolders::new());
+
+        assert_eq!(tools.move_to_bin(id).await.unwrap(), 7);
+    }
+
+    #[tokio::test]
+    async fn move_to_bin_fails_with_context_when_trashing_fails() {
+        let mut documents = MockDocuments::new();
+        documents
+            .expect_trash()
+            .times(1)
+            .return_once(|_| Err(ErrorKind::InvalidChangelogEvent("refused".into()).into()));
+        let tools = tools(documents, MockFolders::new());
+
+        let err = tools.move_to_bin(Uuid::now_v7()).await.unwrap_err();
+
+        assert!(err.has_context(), "missing context: {err}");
+    }
+
+    #[tokio::test]
+    async fn bin_lists_the_documents_in_it() {
+        let trashed = vec![crate::domains::documents::FakeTrashedDocument::new().build()];
+        let returned = trashed.clone();
+        let mut documents = MockDocuments::new();
+        documents
+            .expect_list_bin()
+            .times(1)
+            .return_once(move || Ok(returned));
+        let tools = tools(documents, MockFolders::new());
+
+        assert_eq!(tools.bin().await.unwrap(), trashed);
+    }
+
+    #[tokio::test]
+    async fn restore_from_bin_restores_the_document() {
+        let id = Uuid::now_v7();
+        let mut documents = MockDocuments::new();
+        documents
+            .expect_restore()
+            .with(eq(id))
+            .times(1)
+            .return_once(|_| Ok(()));
+        let tools = tools(documents, MockFolders::new());
+
+        tools.restore_from_bin(id).await.unwrap();
     }
 }
