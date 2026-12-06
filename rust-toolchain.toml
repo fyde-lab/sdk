@@ -1,0 +1,5 @@
+# The toolchain CI, the dev shell and every contributor build with. Bump it
+# deliberately (it must stay at or above `oar-ocr`'s MSRV, 1.95).
+[toolchain]
+channel = "1.98.1"
+components = ["rustfmt", "clippy"]
