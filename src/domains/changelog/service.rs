@@ -17,7 +17,7 @@ use crate::{Error, ErrorContext as _, ErrorKind, Result};
 use super::Service;
 use super::crypto;
 use super::grpc_client::{ChangelogEvent as ProtoChangelogEvent, FydeClient};
-use super::models::{Change, ChangelogEvent, EventType, LoggedEntry, Stamp, SyncProgress, Writer};
+use super::models::{Change, ChangelogEvent, EventType, LoggedEntry, Stamp, SyncProgress};
 use super::storage::CursorStorage;
 
 impl ChangelogEvent {
@@ -33,13 +33,22 @@ impl ChangelogEvent {
             )
         })?;
 
-        let (stamp, subject_id, change) = crypto::decrypt_event(secrets, &proto.encrypted_content)
+        // Set by the server from the session that recorded the entry: every
+        // entry carries one (empty only for entries recorded before the
+        // server kept it, which no client reads back).
+        let session_id = Uuid::parse_str(&proto.session_id).with_context(|| {
+            format!(
+                "invalid session id {:?} returned by server for changelog event {id}",
+                proto.session_id
+            )
+        })?;
+        let (seq, subject_id, change) = crypto::decrypt_event(secrets, &proto.encrypted_content)
             .await
             .with_context(|| format!("failed to decrypt changelog event {id}"))?;
 
         Ok(Self {
             id,
-            stamp,
+            stamp: Stamp { session_id, seq },
             subject_id,
             change,
         })
@@ -237,9 +246,9 @@ pub(super) struct ChangelogClient<
     /// See [`Service::sync_progress`].
     progress: Mutex<SyncProgress>,
     /// Held by [`Service::send`] from handing out its event's seq until the
-    /// server has answered, so this device's events reach the server in seq
-    /// order: a consumer skips one at or below the last it applied from
-    /// this writer, so one recorded out of order would be lost.
+    /// server has answered, so this session's events reach the server in
+    /// seq order: a consumer skips one at or below the last it applied from
+    /// this session, so one recorded out of order would be lost.
     send_lock: tokio::sync::Mutex<()>,
 }
 
@@ -649,7 +658,7 @@ impl<
                 .decode(proto_event)
                 .await
                 .map_err(|err| self.event_failed(&proto_id, err))?;
-            let Stamp { writer_id, seq } = event.stamp;
+            let Stamp { session_id, seq } = event.stamp;
             let logged = LoggedEntry {
                 id: event.id,
                 subject_id: event.subject_id,
@@ -659,20 +668,22 @@ impl<
 
             // The server can't forge or re-encrypt an event, but it can serve
             // an old one again under a new id, e.g. to roll an installed
-            // script or a document's metadata back: a writer's events are
+            // script or a document's metadata back: a session's events are
             // applied in increasing seq only, so one at or below the last
-            // applied from its writer is skipped. A gap is fine (a send that
-            // failed, an entry pruned).
+            // applied from its session is skipped. A gap is fine (a send
+            // that failed, an entry pruned).
             let last_seq = self
                 .cursor_storage
-                .last_seq(writer_id)
+                .last_seq(session_id)
                 .await
-                .with_context(|| format!("failed to read writer {writer_id}'s last applied seq"))?;
+                .with_context(|| {
+                    format!("failed to read session {session_id}'s last applied seq")
+                })?;
             if last_seq.is_some_and(|last_seq| seq <= last_seq) {
                 tracing::warn!(
                     event_id = %event.id,
                     subject_id = %event.subject_id,
-                    %writer_id,
+                    %session_id,
                     seq,
                     "skipping changelog event {}: it replays an event already applied",
                     event.id
@@ -713,7 +724,7 @@ impl<
             self.event_applied();
 
             self.cursor_storage
-                .mark_applied(&logged, writer_id, seq)
+                .mark_applied(&logged, session_id, seq)
                 .await
                 .with_context(|| {
                     format!("failed to record changelog event {} as applied", event.id)
@@ -888,26 +899,16 @@ impl<
         let event_type = change.event_type();
         let _sending = self.send_lock.lock().await;
 
-        let writer = match self
+        // The server stamps the entry with this session; local state is
+        // wiped with the session, so a new one numbers its events from 1.
+        let seq = self
             .cursor_storage
-            .get_writer()
+            .last_sent_seq()
             .await
-            .context("failed to read this device's changelog writer")?
-        {
-            Some(writer) => writer,
-            // This device's first event since its database was created (or
-            // wiped at logout).
-            None => Writer {
-                id: Uuid::now_v7(),
-                last_seq: 0,
-            },
-        };
-        let stamp = Stamp {
-            writer_id: writer.id,
-            seq: writer.last_seq + 1,
-        };
+            .context("failed to read this device's last sent changelog seq")?
+            + 1;
 
-        let encrypted_content = crypto::encrypt_event(&*self.secrets, stamp, subject_id, change)
+        let encrypted_content = crypto::encrypt_event(&*self.secrets, seq, subject_id, change)
             .await
             .context("failed to encrypt changelog event")?;
         if encrypted_content.len() > super::MAX_EVENT_BYTES {
@@ -923,12 +924,9 @@ impl<
         // this send fails after the server recorded it: its seq is then
         // only a gap.
         self.cursor_storage
-            .save_writer(Writer {
-                id: writer.id,
-                last_seq: stamp.seq,
-            })
+            .save_last_sent_seq(seq)
             .await
-            .context("failed to save this device's changelog writer")?;
+            .context("failed to save this device's last sent changelog seq")?;
 
         self.grpc
             .record_event(encrypted_content)
@@ -1049,10 +1047,10 @@ mod tests {
     }
 
     /// A proto event carrying `change` to `subject_id`, encrypted, as the
-    /// first event of a writer of its own.
+    /// first event of a session of its own.
     fn change_proto_event(id: Uuid, subject_id: Uuid, change: &Change) -> ProtoChangelogEvent {
         let stamp = Stamp {
-            writer_id: Uuid::now_v7(),
+            session_id: Uuid::now_v7(),
             seq: 1,
         };
         stamped_proto_event(id, stamp, subject_id, change)
@@ -1068,7 +1066,7 @@ mod tests {
     ) -> ProtoChangelogEvent {
         let encrypted_content = futures::executor::block_on(crypto::encrypt_event(
             &*fake_secrets(),
-            stamp,
+            stamp.seq,
             subject_id,
             change,
         ))
@@ -1076,6 +1074,7 @@ mod tests {
         ProtoChangelogEvent {
             id: id.to_string(),
             encrypted_content,
+            session_id: stamp.session_id.to_string(),
         }
     }
 
@@ -1154,13 +1153,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn consume_records_each_applied_event_under_its_writer_and_seq() {
+    async fn consume_records_each_applied_event_under_its_session_and_seq() {
         let document_id = Uuid::now_v7();
         let event_id = Uuid::now_v7();
-        let writer_id = Uuid::now_v7();
+        let session_id = Uuid::now_v7();
         let proto = stamped_proto_event(
             event_id,
-            Stamp { writer_id, seq: 3 },
+            Stamp { session_id, seq: 3 },
             document_id,
             &renaming(),
         );
@@ -1183,12 +1182,12 @@ mod tests {
             .returning(|| Ok(Uuid::nil()));
         cursor_storage
             .expect_last_seq()
-            .withf(move |writer| *writer == writer_id)
+            .withf(move |session| *session == session_id)
             .times(1)
             .returning(|_| Ok(Some(2)));
         cursor_storage
             .expect_mark_applied()
-            .withf(move |entry, writer, seq| {
+            .withf(move |entry, session, seq| {
                 *entry
                     == LoggedEntry {
                         id: event_id,
@@ -1196,7 +1195,7 @@ mod tests {
                         event_type: EventType::DocumentRenamed,
                         replay: false,
                     }
-                    && *writer == writer_id
+                    && *session == session_id
                     && *seq == 3
             })
             .times(1)
@@ -1221,12 +1220,12 @@ mod tests {
     /// Seqs may skip (a send that failed, an entry pruned): only going back
     /// is a replay.
     #[tokio::test]
-    async fn consume_applies_an_event_after_a_gap_in_its_writers_seqs() {
-        let writer_id = Uuid::now_v7();
+    async fn consume_applies_an_event_after_a_gap_in_its_sessions_seqs() {
+        let session_id = Uuid::now_v7();
         let event_id = Uuid::now_v7();
         let proto = stamped_proto_event(
             event_id,
-            Stamp { writer_id, seq: 9 },
+            Stamp { session_id, seq: 9 },
             Uuid::now_v7(),
             &renaming(),
         );
@@ -1412,7 +1411,7 @@ mod tests {
         cursor_storage
             .expect_get_cursor()
             .returning(|| Ok(Uuid::nil()));
-        // The event is its writer's first: at or below what was applied.
+        // The event is its session's first: at or below what was applied.
         cursor_storage
             .expect_last_seq()
             .times(1)
@@ -2539,18 +2538,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn consume_applies_a_writers_events_in_turn() {
-        let writer_id = Uuid::now_v7();
+    async fn consume_applies_a_sessions_events_in_turn() {
+        let session_id = Uuid::now_v7();
         let (first_id, second_id) = (Uuid::now_v7(), Uuid::now_v7());
         let first = stamped_proto_event(
             first_id,
-            Stamp { writer_id, seq: 1 },
+            Stamp { session_id, seq: 1 },
             Uuid::now_v7(),
             &Change::DocumentDeleted,
         );
         let second = stamped_proto_event(
             second_id,
-            Stamp { writer_id, seq: 2 },
+            Stamp { session_id, seq: 2 },
             Uuid::now_v7(),
             &Change::DocumentDeleted,
         );
@@ -2608,6 +2607,7 @@ mod tests {
         let undecryptable = ProtoChangelogEvent {
             id: Uuid::now_v7().to_string(),
             encrypted_content: vec![0; 128],
+            session_id: Uuid::now_v7().to_string(),
         };
         let client = client_streaming(vec![undecryptable]);
 
@@ -3270,8 +3270,10 @@ mod tests {
             .returning(|_| Ok(Uuid::now_v7()));
         // No `expect_prune_entries()`: nothing is dead yet.
         let mut cursor_storage = MockCursorStorage::new();
-        cursor_storage.expect_get_writer().returning(|| Ok(None));
-        cursor_storage.expect_save_writer().returning(|_| Ok(()));
+        cursor_storage.expect_last_sent_seq().returning(|| Ok(0));
+        cursor_storage
+            .expect_save_last_sent_seq()
+            .returning(|_| Ok(()));
         let client = compacting_client(log.0, Vec::new(), grpc, cursor_storage);
 
         let compaction = client.compact().await.unwrap();
@@ -3327,8 +3329,8 @@ mod tests {
         assert!(err.has_context(), "missing context: {err}");
     }
 
-    /// A client sending through `grpc`, with `cursor_storage` holding its
-    /// writer.
+    /// A client sending through `grpc`, with `cursor_storage` holding the
+    /// last seq it sent.
     fn sending_client(
         grpc: MockFydeClient,
         cursor_storage: MockCursorStorage,
@@ -3347,31 +3349,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn send_encrypts_the_event_stamped_with_this_writers_next_seq() {
+    async fn send_encrypts_the_event_with_this_sessions_next_seq() {
         let document_id = Uuid::now_v7();
-        let writer_id = Uuid::now_v7();
         let metadata = FakeMetadata::new().build();
 
         let mut sequence = mockall::Sequence::new();
         let mut cursor_storage = MockCursorStorage::new();
         cursor_storage
-            .expect_get_writer()
+            .expect_last_sent_seq()
             .times(1)
             .in_sequence(&mut sequence)
-            .returning(move || {
-                Ok(Some(Writer {
-                    id: writer_id,
-                    last_seq: 4,
-                }))
-            });
+            .returning(|| Ok(4));
         // Saved before the event is sent, so its seq is never handed out
         // again.
         cursor_storage
-            .expect_save_writer()
-            .with(mockall::predicate::eq(Writer {
-                id: writer_id,
-                last_seq: 5,
-            }))
+            .expect_save_last_sent_seq()
+            .with(mockall::predicate::eq(5))
             .times(1)
             .in_sequence(&mut sequence)
             .returning(|_| Ok(()));
@@ -3387,7 +3380,7 @@ mod tests {
                 .unwrap();
                 decrypted
                     == (
-                        Stamp { writer_id, seq: 5 },
+                        5,
                         document_id,
                         Change::DocumentUploaded {
                             content: b"body".to_vec(),
@@ -3412,67 +3405,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn send_starts_a_new_writer_at_seq_one_on_a_device_that_never_sent() {
-        let saved = Arc::new(Mutex::new(None::<Writer>));
-
+    async fn send_starts_at_seq_one_in_a_session_that_never_sent() {
         let mut cursor_storage = MockCursorStorage::new();
-        cursor_storage.expect_get_writer().returning(|| Ok(None));
-        let saving = saved.clone();
+        cursor_storage.expect_last_sent_seq().returning(|| Ok(0));
         cursor_storage
-            .expect_save_writer()
-            .returning(move |writer| {
-                *saving.lock().unwrap() = Some(writer);
-                Ok(())
-            });
-        let sent = Arc::new(Mutex::new(None::<Stamp>));
-        let sending = sent.clone();
+            .expect_save_last_sent_seq()
+            .with(mockall::predicate::eq(1))
+            .times(1)
+            .returning(|_| Ok(()));
         let mut mock_grpc = counting_grpc();
         mock_grpc
             .expect_record_event()
-            .returning(move |encrypted_content| {
-                let (stamp, _, _) = futures::executor::block_on(crypto::decrypt_event(
+            .withf(|encrypted_content| {
+                let (seq, _, _) = futures::executor::block_on(crypto::decrypt_event(
                     &*fake_secrets(),
-                    &encrypted_content,
+                    encrypted_content,
                 ))
                 .unwrap();
-                *sending.lock().unwrap() = Some(stamp);
-                Ok(Uuid::now_v7())
-            });
+                seq == 1
+            })
+            .times(1)
+            .returning(|_| Ok(Uuid::now_v7()));
 
         sending_client(mock_grpc, cursor_storage)
             .send(Uuid::now_v7(), &Change::DocumentDeleted)
             .await
             .unwrap();
-
-        let writer = saved.lock().unwrap().unwrap();
-        assert_eq!(writer.last_seq, 1);
-        assert_eq!(
-            *sent.lock().unwrap(),
-            Some(Stamp {
-                writer_id: writer.id,
-                seq: 1
-            })
-        );
     }
 
     /// A send that fails after the seq was saved leaves it as a gap: the
     /// next event gets the following one, never the same.
     #[tokio::test]
     async fn send_never_hands_out_a_seq_again_after_a_failed_send() {
-        let writer = Arc::new(Mutex::new(Writer {
-            id: Uuid::now_v7(),
-            last_seq: 1,
-        }));
+        let last_sent = Arc::new(Mutex::new(1_u64));
         let mut cursor_storage = MockCursorStorage::new();
-        let reading = writer.clone();
+        let reading = last_sent.clone();
         cursor_storage
-            .expect_get_writer()
-            .returning(move || Ok(Some(*reading.lock().unwrap())));
-        let saving = writer.clone();
-        cursor_storage.expect_save_writer().returning(move |saved| {
-            *saving.lock().unwrap() = saved;
-            Ok(())
-        });
+            .expect_last_sent_seq()
+            .returning(move || Ok(*reading.lock().unwrap()));
+        let saving = last_sent.clone();
+        cursor_storage
+            .expect_save_last_sent_seq()
+            .returning(move |seq| {
+                *saving.lock().unwrap() = seq;
+                Ok(())
+            });
         let mut attempts = 0;
         let mut mock_grpc = counting_grpc();
         mock_grpc.expect_record_event().returning(move |_| {
@@ -3488,15 +3465,15 @@ mod tests {
         assert!(client.send(Uuid::now_v7(), &renaming()).await.is_err());
         client.send(Uuid::now_v7(), &renaming()).await.unwrap();
 
-        assert_eq!(writer.lock().unwrap().last_seq, 3);
+        assert_eq!(*last_sent.lock().unwrap(), 3);
     }
 
     #[tokio::test]
     async fn send_refuses_an_event_larger_than_the_server_accepts() {
-        // No `expect_record_event()` nor `expect_save_writer()`: the mocks
-        // panic if it reaches the transport layer, or uses up a seq.
+        // No `expect_record_event()` nor `expect_save_last_sent_seq()`: the
+        // mocks panic if it reaches the transport layer, or uses up a seq.
         let mut cursor_storage = MockCursorStorage::new();
-        cursor_storage.expect_get_writer().returning(|| Ok(None));
+        cursor_storage.expect_last_sent_seq().returning(|| Ok(0));
         let client = sending_client(counting_grpc(), cursor_storage);
 
         let err = client
