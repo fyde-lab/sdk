@@ -26,7 +26,7 @@ use mockall::automock;
 use rand::Rng;
 use zeroize::Zeroizing;
 
-use crate::{ErrorContext as _, ErrorKind, Result};
+use crate::{Error, ErrorContext as _, ErrorKind, Result};
 
 const MAGIC: &[u8; 7] = b"FYDESRC";
 /// The only layout this SDK writes and reads. A reader meeting a higher one
@@ -151,16 +151,19 @@ fn open(file: &[u8], password: &str) -> Result<Zeroizing<Vec<u8>>> {
         .into());
     }
     let (header, ciphertext) = file.split_at(HEADER_LEN);
-    let mut at = MAGIC.len() + 1;
-    let mut next_u32 = || {
-        let value = u32::from_le_bytes(header[at..at + 4].try_into().expect("4 bytes"));
-        at += 4;
-        value
+    let truncated = || -> Error { ErrorKind::InvalidSourcesFile("truncated header".into()).into() };
+    let u32_at = |at: usize| -> Result<u32> {
+        header
+            .get(at..at + 4)
+            .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
+            .map(u32::from_le_bytes)
+            .ok_or_else(truncated)
     };
+    let costs_at = MAGIC.len() + 1;
     let cost = KdfCost {
-        m_cost_kib: next_u32(),
-        t_cost: next_u32(),
-        p_cost: next_u32(),
+        m_cost_kib: u32_at(costs_at).context("failed to read the memory cost")?,
+        t_cost: u32_at(costs_at + 4).context("failed to read the time cost")?,
+        p_cost: u32_at(costs_at + 8).context("failed to read the parallelism cost")?,
     };
     if cost.m_cost_kib > MAX_M_COST_KIB || cost.t_cost > MAX_T_COST || cost.p_cost > MAX_P_COST {
         return Err(ErrorKind::InvalidSourcesFile(format!(
@@ -170,9 +173,11 @@ fn open(file: &[u8], password: &str) -> Result<Zeroizing<Vec<u8>>> {
     }
     let salt_at = MAGIC.len() + 1 + 3 * 4;
     let salt = &header[salt_at..salt_at + SALT_LEN];
-    let nonce: [u8; NONCE_LEN] = header[salt_at + SALT_LEN..]
-        .try_into()
-        .expect("the header ends with the nonce");
+    let nonce: [u8; NONCE_LEN] = header
+        .get(salt_at + SALT_LEN..)
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or_else(truncated)
+        .context("failed to read the nonce")?;
 
     let key = derive_key(password, salt, cost).context("failed to derive the file's key")?;
     Aes256Gcm::new(&(*key).into())
