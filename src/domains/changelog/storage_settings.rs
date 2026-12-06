@@ -1,21 +1,28 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use sqlx::SqlitePool;
+use sqlx::{SqliteConnection, SqlitePool};
 use uuid::Uuid;
 
 use crate::domains::settings::Service as SettingsService;
-use crate::{ErrorContext as _, Result};
+use crate::{Error, ErrorContext as _, ErrorKind, Result};
 
+use super::models::{EventType, LoggedEntry};
 use super::storage::CursorStorage;
 
 /// The key under which the changelog consumption cursor is persisted in
 /// the SDK's local settings store.
 const CURSOR_KEY: &str = "changelog_cursor_id";
 
+/// The key under which the last seq this device handed out to an event it
+/// publishes is persisted in the SDK's local settings store.
+const LAST_SENT_SEQ_KEY: &str = "changelog_last_sent_seq";
+
 /// A [`CursorStorage`] keeping the cursor in the SDK's local settings store
-/// (as its canonical UUID string representation) and applied events'
-/// digests in the local database's `applied_changelog_events` table.
+/// (as its canonical UUID string representation), as well as the last seq
+/// this device handed out, and each session's last applied seq and the
+/// index of consumed entries in the local database's `changelog_sessions`
+/// and `changelog_entries` tables.
 pub(crate) struct LocalCursorStorage {
     settings: Arc<dyn SettingsService>,
     pool: SqlitePool,
@@ -51,24 +58,140 @@ impl CursorStorage for LocalCursorStorage {
             .with_context(|| format!("failed to save changelog cursor {id} to local settings"))
     }
 
-    async fn is_applied(&self, digest: &[u8; 32]) -> Result<bool> {
-        sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM applied_changelog_events WHERE digest = ?1)",
-        )
-        .bind(digest.as_slice())
-        .fetch_one(&self.pool)
-        .await
-        .context("failed to look up an applied changelog event in local database")
+    async fn last_seq(&self, session_id: Uuid) -> Result<Option<u64>> {
+        let seq: Option<i64> =
+            sqlx::query_scalar("SELECT last_seq FROM changelog_sessions WHERE session_id = ?1")
+                .bind(session_id.to_string())
+                .fetch_optional(&self.pool)
+                .await
+                .with_context(|| {
+                    format!("failed to read session {session_id}'s last applied seq locally")
+                })?;
+
+        Ok(seq.map(|seq| seq as u64))
     }
 
-    async fn mark_applied(&self, digest: &[u8; 32]) -> Result<()> {
-        sqlx::query("INSERT OR IGNORE INTO applied_changelog_events (digest) VALUES (?1)")
-            .bind(digest.as_slice())
-            .execute(&self.pool)
+    async fn mark_applied(&self, entry: &LoggedEntry, session_id: Uuid, seq: u64) -> Result<()> {
+        let mut transaction = self
+            .pool
+            .begin()
             .await
-            .context("failed to record an applied changelog event in local database")?;
-        Ok(())
+            .context("failed to begin recording an applied changelog event")?;
+        sqlx::query(
+            "INSERT INTO changelog_sessions (session_id, last_seq) VALUES (?1, ?2) \
+             ON CONFLICT (session_id) DO UPDATE SET last_seq = excluded.last_seq",
+        )
+        .bind(session_id.to_string())
+        .bind(seq as i64)
+        .execute(&mut *transaction)
+        .await
+        .with_context(|| {
+            format!("failed to save session {session_id}'s last applied seq locally")
+        })?;
+        insert_entry(&mut transaction, entry).await?;
+        transaction
+            .commit()
+            .await
+            .with_context(|| format!("failed to record changelog event {} as applied", entry.id))
     }
+
+    async fn mark_replayed(&self, entry: &LoggedEntry) -> Result<()> {
+        let mut connection = self
+            .pool
+            .acquire()
+            .await
+            .context("failed to acquire a local database connection")?;
+        insert_entry(&mut connection, entry).await
+    }
+
+    async fn list_entries(&self) -> Result<Vec<LoggedEntry>> {
+        let rows: Vec<(String, String, String, bool)> = sqlx::query_as(
+            "SELECT id, subject_id, event_type, replay FROM changelog_entries ORDER BY id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to list the consumed changelog entries")?;
+
+        rows.into_iter()
+            .map(|(id, subject_id, event_type, replay)| {
+                Ok(LoggedEntry {
+                    id: Uuid::parse_str(&id)
+                        .with_context(|| format!("invalid changelog entry id {id:?}"))?,
+                    subject_id: Uuid::parse_str(&subject_id).with_context(|| {
+                        format!("invalid subject id {subject_id:?} of changelog entry {id}")
+                    })?,
+                    event_type: EventType::from_name(&event_type)
+                        .ok_or_else(|| {
+                            Error::from(ErrorKind::InvalidChangelogEvent(format!(
+                                "unknown event type {event_type:?}"
+                            )))
+                        })
+                        .with_context(|| format!("invalid changelog entry {id} stored locally"))?,
+                    replay,
+                })
+            })
+            .collect()
+    }
+
+    async fn delete_entries(&self, ids: &[Uuid]) -> Result<()> {
+        let mut transaction = self
+            .pool
+            .begin()
+            .await
+            .context("failed to begin removing pruned changelog entries")?;
+        for id in ids {
+            sqlx::query("DELETE FROM changelog_entries WHERE id = ?1")
+                .bind(id.to_string())
+                .execute(&mut *transaction)
+                .await
+                .with_context(|| format!("failed to remove changelog entry {id} locally"))?;
+        }
+        transaction
+            .commit()
+            .await
+            .context("failed to remove pruned changelog entries locally")
+    }
+
+    async fn last_sent_seq(&self) -> Result<u64> {
+        let value =
+            self.settings.get(LAST_SENT_SEQ_KEY).await.context(
+                "failed to fetch this device's last sent changelog seq from local settings",
+            )?;
+
+        match value {
+            Some(value) => value.parse().with_context(|| {
+                format!("invalid last sent changelog seq {value:?} stored in local settings")
+            }),
+            None => Ok(0),
+        }
+    }
+
+    async fn save_last_sent_seq(&self, seq: u64) -> Result<()> {
+        self.settings
+            .set(LAST_SENT_SEQ_KEY, &seq.to_string())
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to save this device's last sent changelog seq {seq} to local settings"
+                )
+            })
+    }
+}
+
+/// Adds `entry` to the `changelog_entries` index on `connection`.
+async fn insert_entry(connection: &mut SqliteConnection, entry: &LoggedEntry) -> Result<()> {
+    sqlx::query(
+        "INSERT OR IGNORE INTO changelog_entries (id, subject_id, event_type, replay) \
+         VALUES (?1, ?2, ?3, ?4)",
+    )
+    .bind(entry.id.to_string())
+    .bind(entry.subject_id.to_string())
+    .bind(entry.event_type.as_str())
+    .bind(entry.replay)
+    .execute(connection)
+    .await
+    .with_context(|| format!("failed to index changelog entry {} locally", entry.id))?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -92,31 +215,129 @@ mod tests {
         LocalCursorStorage::new(Arc::new(settings), pool)
     }
 
-    #[tokio::test]
-    async fn is_applied_is_false_for_an_event_never_marked() {
-        let storage = storage(MockSettingsService::new()).await;
-
-        assert!(!storage.is_applied(&[1; 32]).await.unwrap());
+    fn logged(id: Uuid, event_type: EventType, replay: bool) -> LoggedEntry {
+        LoggedEntry {
+            id,
+            subject_id: Uuid::now_v7(),
+            event_type,
+            replay,
+        }
     }
 
     #[tokio::test]
-    async fn mark_applied_then_is_applied_recognises_only_that_event() {
+    async fn last_seq_is_none_for_a_session_never_applied() {
         let storage = storage(MockSettingsService::new()).await;
 
-        storage.mark_applied(&[1; 32]).await.unwrap();
-
-        assert!(storage.is_applied(&[1; 32]).await.unwrap());
-        assert!(!storage.is_applied(&[2; 32]).await.unwrap());
+        assert_eq!(storage.last_seq(Uuid::now_v7()).await.unwrap(), None);
     }
 
     #[tokio::test]
-    async fn mark_applied_twice_is_not_an_error() {
+    async fn mark_applied_sets_only_that_sessions_last_seq_and_indexes_the_entry() {
         let storage = storage(MockSettingsService::new()).await;
+        let (session, other_session) = (Uuid::now_v7(), Uuid::now_v7());
+        let first = logged(Uuid::now_v7(), EventType::DocumentUploaded, false);
+        let second = logged(Uuid::now_v7(), EventType::DocumentRenamed, false);
 
-        storage.mark_applied(&[1; 32]).await.unwrap();
-        storage.mark_applied(&[1; 32]).await.unwrap();
+        storage.mark_applied(&first, session, 1).await.unwrap();
+        storage.mark_applied(&second, session, 4).await.unwrap();
 
-        assert!(storage.is_applied(&[1; 32]).await.unwrap());
+        assert_eq!(storage.last_seq(session).await.unwrap(), Some(4));
+        assert_eq!(storage.last_seq(other_session).await.unwrap(), None);
+        assert_eq!(storage.list_entries().await.unwrap(), vec![first, second]);
+    }
+
+    #[tokio::test]
+    async fn mark_replayed_indexes_the_entry_without_moving_its_sessions_seq() {
+        let storage = storage(MockSettingsService::new()).await;
+        let session = Uuid::now_v7();
+        let applied = logged(Uuid::now_v7(), EventType::FolderCreated, false);
+        let replayed = logged(Uuid::now_v7(), EventType::FolderCreated, true);
+        storage.mark_applied(&applied, session, 2).await.unwrap();
+
+        storage.mark_replayed(&replayed).await.unwrap();
+
+        assert_eq!(storage.last_seq(session).await.unwrap(), Some(2));
+        assert_eq!(
+            storage.list_entries().await.unwrap(),
+            vec![applied, replayed]
+        );
+    }
+
+    #[tokio::test]
+    async fn list_entries_orders_them_by_id_and_delete_entries_removes_only_those_named() {
+        let storage = storage(MockSettingsService::new()).await;
+        let base = Uuid::now_v7().as_u128();
+        let entries: Vec<_> = (0..3)
+            .map(|offset| {
+                logged(
+                    Uuid::from_u128(base + offset),
+                    EventType::DocumentMoved,
+                    false,
+                )
+            })
+            .collect();
+        for entry in entries.iter().rev() {
+            storage.mark_replayed(entry).await.unwrap();
+        }
+        assert_eq!(storage.list_entries().await.unwrap(), entries);
+
+        storage
+            .delete_entries(&[entries[0].id, entries[2].id, Uuid::now_v7()])
+            .await
+            .unwrap();
+
+        assert_eq!(storage.list_entries().await.unwrap(), vec![entries[1]]);
+    }
+
+    #[tokio::test]
+    async fn last_sent_seq_is_zero_when_never_saved() {
+        let mut settings = MockSettingsService::new();
+        settings
+            .expect_get()
+            .withf(|key| key == LAST_SENT_SEQ_KEY)
+            .returning(|_| Ok(None));
+
+        let storage = storage(settings).await;
+
+        assert_eq!(storage.last_sent_seq().await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn save_last_sent_seq_then_last_sent_seq_reads_it_back() {
+        let saved = Arc::new(std::sync::Mutex::new(None::<String>));
+        let mut settings = MockSettingsService::new();
+        let saving = saved.clone();
+        settings
+            .expect_set()
+            .withf(|key, _| key == LAST_SENT_SEQ_KEY)
+            .times(1)
+            .returning(move |_, value| {
+                *saving.lock().unwrap() = Some(value.to_string());
+                Ok(())
+            });
+        let reading = saved.clone();
+        settings
+            .expect_get()
+            .withf(|key| key == LAST_SENT_SEQ_KEY)
+            .returning(move |_| Ok(reading.lock().unwrap().clone()));
+        let storage = storage(settings).await;
+
+        storage.save_last_sent_seq(12).await.unwrap();
+
+        assert_eq!(storage.last_sent_seq().await.unwrap(), 12);
+    }
+
+    #[tokio::test]
+    async fn last_sent_seq_fails_with_context_on_a_malformed_value() {
+        let mut settings = MockSettingsService::new();
+        settings
+            .expect_get()
+            .returning(|_| Ok(Some("not-a-seq".to_string())));
+        let storage = storage(settings).await;
+
+        let err = storage.last_sent_seq().await.unwrap_err();
+
+        assert!(err.has_context(), "missing context: {err}");
     }
 
     #[tokio::test]

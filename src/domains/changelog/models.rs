@@ -59,6 +59,62 @@ pub enum EventType {
 }
 
 impl EventType {
+    /// Every event type.
+    pub(crate) const ALL: [Self; 16] = [
+        Self::DocumentUploaded,
+        Self::DocumentRenamed,
+        Self::DocumentAttributesUpdated,
+        Self::DocumentMoved,
+        Self::DocumentDeleted,
+        Self::FolderCreated,
+        Self::FolderRenamed,
+        Self::FolderAppearanceChanged,
+        Self::FolderMoved,
+        Self::FolderDeleted,
+        Self::ScriptInstalled,
+        Self::InstallationCredentialsUpdated,
+        Self::InstallationRenamed,
+        Self::InstallationFolderChanged,
+        Self::InstallationUpgraded,
+        Self::ScriptUninstalled,
+    ];
+
+    /// Whether this event is about a document (its `subject_id` is one).
+    pub(crate) fn is_about_document(self) -> bool {
+        self.writes_document() || self == Self::DocumentDeleted
+    }
+
+    /// The name this event type is kept under in the local index of
+    /// consumed entries (see [`LoggedEntry`]). Never change one: it's what
+    /// rows already stored are read back by.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::DocumentUploaded => "DocumentUploaded",
+            Self::DocumentRenamed => "DocumentRenamed",
+            Self::DocumentAttributesUpdated => "DocumentAttributesUpdated",
+            Self::DocumentMoved => "DocumentMoved",
+            Self::DocumentDeleted => "DocumentDeleted",
+            Self::FolderCreated => "FolderCreated",
+            Self::FolderRenamed => "FolderRenamed",
+            Self::FolderAppearanceChanged => "FolderAppearanceChanged",
+            Self::FolderMoved => "FolderMoved",
+            Self::FolderDeleted => "FolderDeleted",
+            Self::ScriptInstalled => "ScriptInstalled",
+            Self::InstallationCredentialsUpdated => "InstallationCredentialsUpdated",
+            Self::InstallationRenamed => "InstallationRenamed",
+            Self::InstallationFolderChanged => "InstallationFolderChanged",
+            Self::InstallationUpgraded => "InstallationUpgraded",
+            Self::ScriptUninstalled => "ScriptUninstalled",
+        }
+    }
+
+    /// The event type [`Self::as_str`] names `name`, if any.
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|event_type| event_type.as_str() == name)
+    }
+
     /// Whether this event caches or changes a document (and so needs the
     /// indexing model to be applied).
     pub(crate) fn writes_document(self) -> bool {
@@ -214,8 +270,46 @@ impl SyncProgress {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChangelogEvent {
     pub(super) id: Uuid,
+    /// Which session published it, and where in that session's events:
+    /// see [`Stamp`].
+    pub(super) stamp: Stamp,
     pub(super) subject_id: Uuid,
     pub(super) change: Change,
+}
+
+/// Where an event comes in its session's own events. Every session (a
+/// login on a device) numbers the events it publishes 1, 2, 3…: `seq` is
+/// encrypted with the event, so the server can neither forge nor alter it.
+/// `session_id` is the server's, which records the session each entry came
+/// from (never reusing a session id, and keeping it once the session is
+/// closed). A consumer applies a session's events only in increasing
+/// `seq`: one at or below the last it applied from that session is a
+/// replay (the server serving an event again), and skipped. Gaps are
+/// allowed: a send that failed, or an entry pruned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Stamp {
+    pub(crate) session_id: Uuid,
+    pub(crate) seq: u64,
+}
+
+/// One consumed entry, as the local index compaction plans from keeps it:
+/// enough to tell which entries are dead without decrypting them again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LoggedEntry {
+    /// The entry's id on the server, which orders entries.
+    pub(crate) id: Uuid,
+    pub(crate) subject_id: Uuid,
+    pub(crate) event_type: EventType,
+    /// Whether it was skipped as a replay of an event already applied (see
+    /// [`Stamp`]): such an entry is dead at once.
+    pub(crate) replay: bool,
+}
+
+/// What a `PruneEntries` call deleted on the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Pruned {
+    pub(crate) count: u64,
+    pub(crate) released_bytes: u64,
 }
 
 impl ChangelogEvent {
@@ -269,6 +363,10 @@ impl FakeChangelogEvent {
         Self {
             event: ChangelogEvent {
                 id: Uuid::now_v7(),
+                stamp: Stamp {
+                    session_id: Uuid::now_v7(),
+                    seq: 1,
+                },
                 subject_id: Uuid::now_v7(),
                 change: Change::DocumentUploaded {
                     content: crate::tools::testing::random_bytes(64),
@@ -405,6 +503,14 @@ mod tests {
             },
             Change::ScriptUninstalled,
         ]
+    }
+
+    #[test]
+    fn every_event_type_is_read_back_by_its_name() {
+        for event_type in EventType::ALL {
+            assert_eq!(EventType::from_name(event_type.as_str()), Some(event_type));
+        }
+        assert_eq!(EventType::from_name("SomethingElse"), None);
     }
 
     #[test]
