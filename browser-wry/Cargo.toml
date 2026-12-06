@@ -2,7 +2,11 @@
 name = "fyde-browser-wry"
 version = "0.1.0"
 edition = "2024"
+publish = false
 description = "The desktop webview fyde-sdk's `fyde.browser` runs on"
+
+[lints]
+workspace = true
 
 [dependencies]
 # The cookie type `wry`'s `WebView::cookies`/`set_cookie` speak: must stay on

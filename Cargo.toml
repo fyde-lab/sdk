@@ -3,10 +3,23 @@
 [workspace]
 members = [".", "browser-wry"]
 
+# Every crate of the workspace opts in with `[lints] workspace = true`. A
+# panic in the SDK takes the app down with it: fallible code returns the
+# crate's `Result` instead (tests may still unwrap, see `clippy.toml`).
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+dbg_macro = "deny"
+todo = "deny"
+
 [package]
 name = "fyde-sdk"
 version = "0.1.0"
 edition = "2024"
+publish = false
+
+[lints]
+workspace = true
 
 [dependencies]
 aes-gcm = "0.11.1"
