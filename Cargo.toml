@@ -25,7 +25,7 @@ workspace = true
 aes-gcm = "0.11.1"
 # Recovery keys are BIP39 mnemonics (`users/crypto.rs`).
 bip39 = { version = "3.0.0", features = ["zeroize"] }
-argon2 = "0.5.3"
+argon2 = "0.6.0"
 async-trait = "0.1.92"
 # Serves the local MCP server (`domains/mcp/http_server.rs`) on a loopback
 # port: only `tokio` (`axum::serve`) and HTTP/1, which MCP clients speak.
