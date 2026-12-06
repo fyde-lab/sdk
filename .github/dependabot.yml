@@ -1,0 +1,25 @@
+# Weekly, grouped update PRs. `ort`/`oar-ocr` (pinned exactly, bumped
+# together by hand: see CLAUDE.md) and `uagent` (pinned: a patch release
+# changes the headers scrapers send) are left to people.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    ignore:
+      - dependency-name: ort
+      - dependency-name: oar-ocr
+      - dependency-name: uagent
+    groups:
+      cargo-patch-and-minor:
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      github-actions:
+        patterns: ["*"]

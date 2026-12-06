@@ -55,7 +55,6 @@ pub(crate) fn random_word() -> &'static str {
 pub(crate) fn random_past_timestamp() -> i64 {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .expect("system clock is before the Unix epoch")
-        .as_secs() as i64;
+        .map_or(0, |since_epoch| since_epoch.as_secs()) as i64;
     now - random_u64(30 * 24 * 60 * 60) as i64
 }

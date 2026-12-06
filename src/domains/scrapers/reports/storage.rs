@@ -93,7 +93,10 @@ pub(crate) struct MemoryStorage {
 impl MemoryStorage {
     /// Every report saved, in the order their runs were first saved.
     pub(crate) fn reports(&self) -> Vec<Report> {
-        self.reports.lock().unwrap().clone()
+        self.reports
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -101,7 +104,10 @@ impl MemoryStorage {
 #[async_trait]
 impl Storage for MemoryStorage {
     async fn save(&self, report: &Report) -> Result<()> {
-        let mut reports = self.reports.lock().unwrap();
+        let mut reports = self
+            .reports
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match reports.iter_mut().find(|saved| saved.id == report.id) {
             Some(saved) => *saved = report.clone(),
             None => reports.push(report.clone()),
@@ -111,7 +117,10 @@ impl Storage for MemoryStorage {
 
     async fn list_latest(&self) -> Result<Vec<ReportSummary>> {
         let mut latest: std::collections::HashMap<&str, &Report> = std::collections::HashMap::new();
-        let reports = self.reports.lock().unwrap();
+        let reports = self
+            .reports
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for report in reports.iter() {
             let name = report.run.name.as_str();
             let newer = latest.get(name).is_none_or(|kept| {

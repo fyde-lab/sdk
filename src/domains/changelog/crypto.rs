@@ -125,14 +125,10 @@ fn aead_encrypt(key: &[u8; KEY_LEN], plaintext: &[u8]) -> Result<Vec<u8>> {
 /// Decrypts a `nonce || ciphertext_with_tag` blob produced by
 /// [`aead_encrypt`] under `key`.
 fn aead_decrypt(key: &[u8; KEY_LEN], blob: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
-    if blob.len() < NONCE_LEN {
+    let Some((nonce_bytes, ciphertext)) = blob.split_first_chunk::<NONCE_LEN>() else {
         return Err(ErrorKind::Encryption("ciphertext too short".into()).into());
-    }
-    let (nonce_bytes, ciphertext) = blob.split_at(NONCE_LEN);
-    let nonce_bytes: [u8; NONCE_LEN] = nonce_bytes
-        .try_into()
-        .expect("split_at(NONCE_LEN) guarantees this length");
-    let nonce = Nonce::from(nonce_bytes);
+    };
+    let nonce = Nonce::from(*nonce_bytes);
 
     let cipher = Aes256Gcm::new(key.into());
     cipher
