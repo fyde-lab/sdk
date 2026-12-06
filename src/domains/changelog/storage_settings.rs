@@ -7,22 +7,22 @@ use uuid::Uuid;
 use crate::domains::settings::Service as SettingsService;
 use crate::{Error, ErrorContext as _, ErrorKind, Result};
 
-use super::models::{EventType, LoggedEntry, Writer};
+use super::models::{EventType, LoggedEntry};
 use super::storage::CursorStorage;
 
 /// The key under which the changelog consumption cursor is persisted in
 /// the SDK's local settings store.
 const CURSOR_KEY: &str = "changelog_cursor_id";
 
-/// The key under which this device's changelog writer is persisted in the
-/// SDK's local settings store, as `<id>:<last seq>`.
-const WRITER_KEY: &str = "changelog_writer";
+/// The key under which the last seq this device handed out to an event it
+/// publishes is persisted in the SDK's local settings store.
+const LAST_SENT_SEQ_KEY: &str = "changelog_last_sent_seq";
 
 /// A [`CursorStorage`] keeping the cursor in the SDK's local settings store
-/// (as its canonical UUID string representation), as well as this device's
-/// writer, and each writer's last applied seq and the index of consumed
-/// entries in the local database's `changelog_writers` and
-/// `changelog_entries` tables.
+/// (as its canonical UUID string representation), as well as the last seq
+/// this device handed out, and each session's last applied seq and the
+/// index of consumed entries in the local database's `changelog_sessions`
+/// and `changelog_entries` tables.
 pub(crate) struct LocalCursorStorage {
     settings: Arc<dyn SettingsService>,
     pool: SqlitePool,
@@ -58,34 +58,36 @@ impl CursorStorage for LocalCursorStorage {
             .with_context(|| format!("failed to save changelog cursor {id} to local settings"))
     }
 
-    async fn last_seq(&self, writer_id: Uuid) -> Result<Option<u64>> {
+    async fn last_seq(&self, session_id: Uuid) -> Result<Option<u64>> {
         let seq: Option<i64> =
-            sqlx::query_scalar("SELECT last_seq FROM changelog_writers WHERE writer_id = ?1")
-                .bind(writer_id.to_string())
+            sqlx::query_scalar("SELECT last_seq FROM changelog_sessions WHERE session_id = ?1")
+                .bind(session_id.to_string())
                 .fetch_optional(&self.pool)
                 .await
                 .with_context(|| {
-                    format!("failed to read writer {writer_id}'s last applied seq locally")
+                    format!("failed to read session {session_id}'s last applied seq locally")
                 })?;
 
         Ok(seq.map(|seq| seq as u64))
     }
 
-    async fn mark_applied(&self, entry: &LoggedEntry, writer_id: Uuid, seq: u64) -> Result<()> {
+    async fn mark_applied(&self, entry: &LoggedEntry, session_id: Uuid, seq: u64) -> Result<()> {
         let mut transaction = self
             .pool
             .begin()
             .await
             .context("failed to begin recording an applied changelog event")?;
         sqlx::query(
-            "INSERT INTO changelog_writers (writer_id, last_seq) VALUES (?1, ?2) \
-             ON CONFLICT (writer_id) DO UPDATE SET last_seq = excluded.last_seq",
+            "INSERT INTO changelog_sessions (session_id, last_seq) VALUES (?1, ?2) \
+             ON CONFLICT (session_id) DO UPDATE SET last_seq = excluded.last_seq",
         )
-        .bind(writer_id.to_string())
+        .bind(session_id.to_string())
         .bind(seq as i64)
         .execute(&mut *transaction)
         .await
-        .with_context(|| format!("failed to save writer {writer_id}'s last applied seq locally"))?;
+        .with_context(|| {
+            format!("failed to save session {session_id}'s last applied seq locally")
+        })?;
         insert_entry(&mut transaction, entry).await?;
         transaction
             .commit()
@@ -150,38 +152,29 @@ impl CursorStorage for LocalCursorStorage {
             .context("failed to remove pruned changelog entries locally")
     }
 
-    async fn get_writer(&self) -> Result<Option<Writer>> {
-        let value = self
-            .settings
-            .get(WRITER_KEY)
-            .await
-            .context("failed to fetch this device's changelog writer from local settings")?;
+    async fn last_sent_seq(&self) -> Result<u64> {
+        let value =
+            self.settings.get(LAST_SENT_SEQ_KEY).await.context(
+                "failed to fetch this device's last sent changelog seq from local settings",
+            )?;
 
-        value
-            .map(|value| {
-                let invalid =
-                    || format!("invalid changelog writer {value:?} stored in local settings");
-                let (id, last_seq) = value
-                    .split_once(':')
-                    .ok_or_else(|| {
-                        Error::from(ErrorKind::InvalidChangelogEvent(
-                            "a writer is saved as `<id>:<last seq>`".into(),
-                        ))
-                    })
-                    .with_context(invalid)?;
-                Ok(Writer {
-                    id: Uuid::parse_str(id).with_context(invalid)?,
-                    last_seq: last_seq.parse().with_context(invalid)?,
-                })
-            })
-            .transpose()
+        match value {
+            Some(value) => value.parse().with_context(|| {
+                format!("invalid last sent changelog seq {value:?} stored in local settings")
+            }),
+            None => Ok(0),
+        }
     }
 
-    async fn save_writer(&self, writer: Writer) -> Result<()> {
+    async fn save_last_sent_seq(&self, seq: u64) -> Result<()> {
         self.settings
-            .set(WRITER_KEY, &format!("{}:{}", writer.id, writer.last_seq))
+            .set(LAST_SENT_SEQ_KEY, &seq.to_string())
             .await
-            .context("failed to save this device's changelog writer to local settings")
+            .with_context(|| {
+                format!(
+                    "failed to save this device's last sent changelog seq {seq} to local settings"
+                )
+            })
     }
 }
 
@@ -232,38 +225,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn last_seq_is_none_for_a_writer_never_applied() {
+    async fn last_seq_is_none_for_a_session_never_applied() {
         let storage = storage(MockSettingsService::new()).await;
 
         assert_eq!(storage.last_seq(Uuid::now_v7()).await.unwrap(), None);
     }
 
     #[tokio::test]
-    async fn mark_applied_sets_only_that_writers_last_seq_and_indexes_the_entry() {
+    async fn mark_applied_sets_only_that_sessions_last_seq_and_indexes_the_entry() {
         let storage = storage(MockSettingsService::new()).await;
-        let (writer, other_writer) = (Uuid::now_v7(), Uuid::now_v7());
+        let (session, other_session) = (Uuid::now_v7(), Uuid::now_v7());
         let first = logged(Uuid::now_v7(), EventType::DocumentUploaded, false);
         let second = logged(Uuid::now_v7(), EventType::DocumentRenamed, false);
 
-        storage.mark_applied(&first, writer, 1).await.unwrap();
-        storage.mark_applied(&second, writer, 4).await.unwrap();
+        storage.mark_applied(&first, session, 1).await.unwrap();
+        storage.mark_applied(&second, session, 4).await.unwrap();
 
-        assert_eq!(storage.last_seq(writer).await.unwrap(), Some(4));
-        assert_eq!(storage.last_seq(other_writer).await.unwrap(), None);
+        assert_eq!(storage.last_seq(session).await.unwrap(), Some(4));
+        assert_eq!(storage.last_seq(other_session).await.unwrap(), None);
         assert_eq!(storage.list_entries().await.unwrap(), vec![first, second]);
     }
 
     #[tokio::test]
-    async fn mark_replayed_indexes_the_entry_without_moving_its_writers_seq() {
+    async fn mark_replayed_indexes_the_entry_without_moving_its_sessions_seq() {
         let storage = storage(MockSettingsService::new()).await;
-        let writer = Uuid::now_v7();
+        let session = Uuid::now_v7();
         let applied = logged(Uuid::now_v7(), EventType::FolderCreated, false);
         let replayed = logged(Uuid::now_v7(), EventType::FolderCreated, true);
-        storage.mark_applied(&applied, writer, 2).await.unwrap();
+        storage.mark_applied(&applied, session, 2).await.unwrap();
 
         storage.mark_replayed(&replayed).await.unwrap();
 
-        assert_eq!(storage.last_seq(writer).await.unwrap(), Some(2));
+        assert_eq!(storage.last_seq(session).await.unwrap(), Some(2));
         assert_eq!(
             storage.list_entries().await.unwrap(),
             vec![applied, replayed]
@@ -297,30 +290,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_writer_is_none_when_never_saved() {
+    async fn last_sent_seq_is_zero_when_never_saved() {
         let mut settings = MockSettingsService::new();
         settings
             .expect_get()
-            .withf(|key| key == WRITER_KEY)
+            .withf(|key| key == LAST_SENT_SEQ_KEY)
             .returning(|_| Ok(None));
 
         let storage = storage(settings).await;
 
-        assert_eq!(storage.get_writer().await.unwrap(), None);
+        assert_eq!(storage.last_sent_seq().await.unwrap(), 0);
     }
 
     #[tokio::test]
-    async fn save_writer_then_get_writer_reads_it_back() {
-        let writer = Writer {
-            id: Uuid::now_v7(),
-            last_seq: 12,
-        };
+    async fn save_last_sent_seq_then_last_sent_seq_reads_it_back() {
         let saved = Arc::new(std::sync::Mutex::new(None::<String>));
         let mut settings = MockSettingsService::new();
         let saving = saved.clone();
         settings
             .expect_set()
-            .withf(|key, _| key == WRITER_KEY)
+            .withf(|key, _| key == LAST_SENT_SEQ_KEY)
             .times(1)
             .returning(move |_, value| {
                 *saving.lock().unwrap() = Some(value.to_string());
@@ -329,24 +318,24 @@ mod tests {
         let reading = saved.clone();
         settings
             .expect_get()
-            .withf(|key| key == WRITER_KEY)
+            .withf(|key| key == LAST_SENT_SEQ_KEY)
             .returning(move |_| Ok(reading.lock().unwrap().clone()));
         let storage = storage(settings).await;
 
-        storage.save_writer(writer).await.unwrap();
+        storage.save_last_sent_seq(12).await.unwrap();
 
-        assert_eq!(storage.get_writer().await.unwrap(), Some(writer));
+        assert_eq!(storage.last_sent_seq().await.unwrap(), 12);
     }
 
     #[tokio::test]
-    async fn get_writer_fails_with_context_on_a_malformed_value() {
+    async fn last_sent_seq_fails_with_context_on_a_malformed_value() {
         let mut settings = MockSettingsService::new();
         settings
             .expect_get()
-            .returning(|_| Ok(Some("not-a-writer".to_string())));
+            .returning(|_| Ok(Some("not-a-seq".to_string())));
         let storage = storage(settings).await;
 
-        let err = storage.get_writer().await.unwrap_err();
+        let err = storage.last_sent_seq().await.unwrap_err();
 
         assert!(err.has_context(), "missing context: {err}");
     }
