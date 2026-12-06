@@ -341,7 +341,7 @@ impl Client {
             secrets,
             sessions.clone(),
             sqlite.clone(),
-            Arc::new(client_directory(&location)),
+            Arc::new(client_directory(&location).context("failed to set up the client directory")?),
             documents.clone(),
             embedding_cache,
             mcp.lifecycle.clone(),
@@ -634,9 +634,7 @@ fn check_models_dir(models_dir: &std::path::Path, location: &DatabaseLocation) -
     let DatabaseLocation::Disk(database) = location else {
         return Ok(());
     };
-    let client_dir = database
-        .parent()
-        .expect("a client database path is always inside its client directory");
+    let client_dir = client_dir_of(database).context("failed to check the models directory")?;
     let normalized = |path: &std::path::Path| {
         std::path::absolute(path)
             .map(|path| lexically_normalized(&path))
@@ -719,21 +717,32 @@ fn lock_instance(location: &DatabaseLocation) -> Result<Option<std::fs::File>> {
 /// `Client` keeps it open) and its instance lock (see
 /// [`instance_lock_path`]), which the `Client` holds. Nothing for an
 /// in-memory database, which keeps no files.
-fn client_directory(location: &DatabaseLocation) -> ClientDirectory {
+fn client_directory(location: &DatabaseLocation) -> Result<ClientDirectory> {
     match location {
         DatabaseLocation::Disk(path) => {
             let mut keep = sql::database_files(path);
             keep.push(instance_lock_path(path));
-            ClientDirectory::Disk {
-                dir: path
-                    .parent()
-                    .expect("a client database path is always inside its client directory")
+            Ok(ClientDirectory::Disk {
+                dir: client_dir_of(path)
+                    .context("failed to find the client directory")?
                     .to_path_buf(),
                 keep,
-            }
+            })
         }
-        DatabaseLocation::Memory => ClientDirectory::Memory,
+        DatabaseLocation::Memory => Ok(ClientDirectory::Memory),
     }
+}
+
+/// The client directory holding the database at `database` (its parent: a
+/// disk database is always `<dir>/<client_name>/fyde.db`).
+fn client_dir_of(database: &std::path::Path) -> Result<&std::path::Path> {
+    database.parent().ok_or_else(|| {
+        ErrorKind::Io(std::io::Error::other(format!(
+            "the database path {} has no parent directory",
+            database.display()
+        )))
+        .into()
+    })
 }
 
 /// Opens the secrets store matching `location`. Secrets (master key, session
@@ -937,7 +946,7 @@ mod tests {
         let database = client_dir.join(DATABASE_FILE_NAME);
 
         let ClientDirectory::Disk { dir, mut keep } =
-            client_directory(&DatabaseLocation::Disk(database))
+            client_directory(&DatabaseLocation::Disk(database)).unwrap()
         else {
             panic!("a disk database must have a client directory");
         };

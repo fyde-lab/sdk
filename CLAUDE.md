@@ -21,9 +21,10 @@ RUSTFLAGS="--cfg tokio_unstable" cargo build --features tokio-console  # tokio-c
 FYDE_TEST_MODELS_DIR=/some/dir cargo test -- --ignored multilingual_e5  # real-model tests (also: gliner_x_base, pp_ocrv5)
 ```
 
-- Dev shell: `shell.nix` via direnv. Rust **1.95+** (`oar-ocr`'s MSRV), `protobuf`, `dbus` (the
-  Secret Service keyring), and the `webkitgtk`/`gtk3` that `fyde-browser-wry`'s `wry` needs (not
-  `fyde-sdk` itself). No `cmake`/`bindgen`.
+- Dev shell: `shell.nix` via direnv. Rust **1.98.1**, pinned by `rust-toolchain.toml` (keep
+  `shell.nix` and the toolchain file on the same version, at least `oar-ocr`'s MSRV 1.95),
+  `protobuf`, `dbus` (the Secret Service keyring), and the `webkitgtk`/`gtk3` that
+  `fyde-browser-wry`'s `wry` needs (not `fyde-sdk` itself). No `cmake`/`bindgen`.
 - `build.rs` runs `buf export` (needs `buf` + network) unless `FYDE_PROTO_DIR` is set. On
   static-ONNX targets, `ort-sys` downloads pyke's library on the first build (`ORT_LIB_PATH` to
   use a local one).

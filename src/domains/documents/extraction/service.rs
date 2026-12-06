@@ -320,6 +320,10 @@ fn attributes(text: &str, class: &Class, mut spans: Vec<Span>) -> BTreeMap<Strin
 fn parse_amount(s: &str) -> Option<i64> {
     // `[0-9]`, not `\d`, which takes any script's digits: they'd then be
     // dropped below ("1２3,45 €" read as 13,45 €).
+    #[allow(
+        clippy::expect_used,
+        reason = "a constant pattern, checked by the tests"
+    )]
     static AMOUNT: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r"(?ix)^

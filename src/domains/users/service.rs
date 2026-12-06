@@ -2520,6 +2520,8 @@ mod tests {
         local_db.expect_wipe().times(1).returning(|| Ok(()));
         let mut local_files = MockLocalFiles::new();
         local_files.expect_clear().times(1).returning(|| Ok(()));
+        let mut mcp = MockLifecycle::new();
+        mcp.expect_shutdown().times(1).return_const(());
 
         let client = UsersClient::with_deps(
             MockFydeClient::new(),
@@ -2531,7 +2533,7 @@ mod tests {
             Arc::new(RecordingDocuments::default()),
         )
         .with_embedding_cache(cleared_cache())
-        .with_mcp(stopped_mcp());
+        .with_mcp(mcp);
 
         client.logout().await.unwrap();
     }

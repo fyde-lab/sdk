@@ -57,13 +57,10 @@ const KSF_M_COST_KIB: u32 = 64 * 1024;
 const KSF_T_COST: u32 = 3;
 const KSF_P_COST: u32 = 4;
 
-fn high_effort_ksf() -> Argon2<'static> {
-    Argon2::new(
-        Algorithm::Argon2id,
-        Version::V0x13,
-        Params::new(KSF_M_COST_KIB, KSF_T_COST, KSF_P_COST, None)
-            .expect("hardcoded Argon2 parameters are valid"),
-    )
+fn high_effort_ksf() -> Result<Argon2<'static>> {
+    let params = Params::new(KSF_M_COST_KIB, KSF_T_COST, KSF_P_COST, None)
+        .map_err(|err| ErrorKind::Encryption(format!("invalid Argon2 parameters: {err}")))?;
+    Ok(Argon2::new(Algorithm::Argon2id, Version::V0x13, params))
 }
 
 /// Client-side state produced by `start_registration`, to be round-tripped
@@ -157,7 +154,7 @@ impl OpaqueClient for DefaultOpaqueClient {
         })?;
 
         let mut rng = OsRng;
-        let ksf = high_effort_ksf();
+        let ksf = high_effort_ksf().context("failed to set up OPAQUE's key stretching")?;
         let result = state
             .0
             .finish(
@@ -198,7 +195,7 @@ impl OpaqueClient for DefaultOpaqueClient {
         })?;
 
         let mut rng = OsRng;
-        let ksf = high_effort_ksf();
+        let ksf = high_effort_ksf().context("failed to set up OPAQUE's key stretching")?;
         let result = state
             .0
             .finish(
