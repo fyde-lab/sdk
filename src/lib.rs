@@ -19,6 +19,7 @@ pub use domains::folders::{
     MAX_FOLDER_NAME_CHARS, Service as FoldersService, UpdateFolderRequest,
 };
 pub use domains::icons::{Icon, Service as IconsService};
+pub use domains::mcp::{DEFAULT_MCP_SERVER_PORT, McpServer, Service as McpService};
 pub use domains::scrapers::{
     HELPERS_LUA as SCRAPER_HELPERS_LUA, OnScraperProgress, OnScraperQuestion, ProgressEvent,
     ProgressStep, ScraperRun, ScraperRunOutcome, ScraperRunUpdate, Service as ScrapersService,
@@ -30,6 +31,10 @@ pub use domains::scripts::{
 };
 pub use domains::server_state::Service as ServerStateService;
 pub use domains::settings::Service as SettingsService;
+pub use domains::sources_file::{
+    ExportSourcesRequest, ImportAccount, ImportAccountStatus, ImportFolder, ImportOutcome,
+    Service as SourcesFileService, SourcesImport,
+};
 pub use domains::usage::{Service as UsageService, Usage};
 pub use domains::users::{
     LoginOutcome, OpenSession, PasswordAnalysis, PasswordStrength, Service as UsersService,
@@ -198,11 +203,13 @@ pub struct Client {
     documents: Arc<dyn DocumentsService>,
     folders: Arc<dyn FoldersService>,
     icons: Arc<dyn IconsService>,
+    mcp: Arc<dyn McpService>,
     scrapers: Arc<dyn ScrapersService>,
     scripts: Arc<dyn ScriptsService>,
     server_state: Arc<dyn ServerStateService>,
     sessions: Arc<SessionsClient>,
     settings: Arc<dyn SettingsService>,
+    sources_file: Arc<dyn SourcesFileService>,
     usage: Arc<dyn UsageService>,
     users: Arc<dyn UsersService>,
     /// The on-device models' background loading started by `init` (unless
@@ -307,6 +314,7 @@ impl Client {
             changelog.clone(),
             folders.clone(),
         );
+        let sources_file = domains::sources_file::init(scripts.clone(), folders.clone());
         let usage = domains::usage::init(channel.clone(), sessions.clone());
         let attributes = domains::documents::attributes::init(channel.clone(), sessions.clone());
         let documents = domains::documents::init(
@@ -321,6 +329,12 @@ impl Client {
             span_finder.clone(),
             config.on_document_change,
         );
+        let mcp = domains::mcp::init(
+            settings.clone(),
+            secrets.clone(),
+            documents.clone(),
+            folders.clone(),
+        );
         let users = domains::users::init(
             channel.clone(),
             settings.clone(),
@@ -330,6 +344,7 @@ impl Client {
             Arc::new(client_directory(&location).context("failed to set up the client directory")?),
             documents.clone(),
             embedding_cache,
+            mcp.lifecycle.clone(),
             jobs.sync,
         )
         .await
@@ -370,17 +385,21 @@ impl Client {
                 .await
                 .context("failed to start changelog sync")?;
         }
+        // Enabled on a previous run: listening again. Never fails `init`.
+        mcp.lifecycle.resume().await;
 
         Ok(Self {
             attributes,
             documents,
             folders,
             icons,
+            mcp: mcp.service,
             scrapers,
             scripts,
             server_state,
             sessions,
             settings: domains::settings::public(settings),
+            sources_file,
             usage,
             users,
             _model_loading: model_loading,
@@ -429,11 +448,24 @@ impl Client {
         self.scripts.as_ref()
     }
 
+    /// Returns a reference to the client's sources file service: exporting
+    /// installations to an encrypted file, and importing one.
+    pub fn sources_file(&self) -> &dyn SourcesFileService {
+        self.sources_file.as_ref()
+    }
+
     /// Returns a reference to the client's icons service: the images shown
     /// for other entities (e.g. [`ScriptMetadata::icon_id`]), cached
     /// locally.
     pub fn icons(&self) -> &dyn IconsService {
         self.icons.as_ref()
+    }
+
+    /// Returns a reference to the client's local MCP server service: lets
+    /// AI assistants on this device read and organize the vault (see
+    /// [`McpService::enable`]). Stopped when the `Client` is dropped.
+    pub fn mcp(&self) -> &dyn McpService {
+        self.mcp.as_ref()
     }
 
     /// Returns a reference to the client's usage service.
@@ -774,6 +806,7 @@ pub fn use_in_process_keystore_for_tests() -> Result<()> {
 pub mod testing {
     pub use crate::domains::documents::{FakeChangelogEvent, FakeDocument, FakeMetadata};
     pub use crate::domains::folders::FakeFolder;
+    pub use crate::domains::mcp::FakeMcpServer;
     pub use crate::domains::scripts::FakeScript;
     pub use crate::domains::users::FakeOpenSession;
 }

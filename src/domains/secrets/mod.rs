@@ -31,9 +31,18 @@ pub(crate) const MASTER_KEY_SECRET: &str = "master_key";
 /// authenticated gRPC call by `sessions`.
 pub(crate) const SESSION_TOKEN_SECRET: &str = "session_token";
 
+/// The secret under which the bearer token the local MCP server requires
+/// (see `mcp::Service::enable`) is kept while it's enabled: anyone holding
+/// it can read and change the vault through that server.
+pub(crate) const MCP_SERVER_TOKEN_SECRET: &str = "mcp_server_token";
+
 /// Every secret this SDK keeps — what [`Service::clear`] deletes. A new
 /// secret must be added here, or `logout` will leave it behind.
-const ALL_SECRETS: &[&str] = &[MASTER_KEY_SECRET, SESSION_TOKEN_SECRET];
+const ALL_SECRETS: &[&str] = &[
+    MASTER_KEY_SECRET,
+    SESSION_TOKEN_SECRET,
+    MCP_SERVER_TOKEN_SECRET,
+];
 
 /// Where [`Service::set`] writes a secret. [`Service::get`] doesn't take
 /// one: it always looks in the OS credential store first, then in the local

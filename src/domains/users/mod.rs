@@ -21,6 +21,7 @@ mod grpc_client;
 mod service;
 
 pub use service::UsersClient;
+pub(crate) use service::ensure_strong_enough;
 pub use service::system_language;
 
 use std::sync::Arc;
@@ -379,7 +380,8 @@ pub trait Service: Send + Sync {
     /// that's offline, or a server that's down, must never be what leaves
     /// the account's keys behind — in which case the server-side session is
     /// left to expire on its own and the failure is only logged. A no-op if
-    /// there is no open session.
+    /// there is no open session. A session token that can't be read counts
+    /// as an open one: local state is cleared, without telling the server.
     async fn logout(&self) -> Result<()>;
 
     /// Changes the password of the account behind the current session,
@@ -514,7 +516,8 @@ pub trait Service: Send + Sync {
 /// back by every other service's gRPC transport to authenticate their own
 /// calls); `settings` holds the cached role and language preference.
 /// `secrets` and `embedding_cache` are cleared, `local_db` wiped and
-/// `local_files` deleted by `logout`. `documents`'
+/// `local_files` deleted by `logout`, once the local MCP server `mcp` is
+/// stopped. `documents`'
 /// [`DocumentsService::start_sync`] is called by `create`/`login` once a
 /// session is open (unless `auto_sync` is off), and [`DocumentsService::stop_sync`] is called by
 /// `logout` to stop that consumption again. The returned service is also
@@ -530,6 +533,7 @@ pub(crate) async fn init(
     local_files: Arc<dyn LocalFiles>,
     documents: Arc<dyn DocumentsService>,
     embedding_cache: Arc<dyn EmbeddingCache>,
+    mcp: Arc<dyn crate::domains::mcp::Lifecycle>,
     auto_sync: bool,
 ) -> Result<Arc<dyn Service>> {
     let users = Arc::new(
@@ -542,6 +546,7 @@ pub(crate) async fn init(
             local_files,
             documents,
             embedding_cache,
+            mcp,
             auto_sync,
         )
         .await

@@ -12,7 +12,7 @@ use uuid::Uuid;
 use crate::{ErrorCode, ErrorContext as _, ErrorKind, Result};
 
 use crate::domains::changelog::{
-    Change, ChangelogEvent, MAX_EVENT_BYTES, Service as ChangelogService, SyncProgress,
+    Change, ChangelogEvent, EventType, MAX_EVENT_BYTES, Service as ChangelogService, SyncProgress,
 };
 use crate::domains::folders::{Folder, Service as FoldersService};
 
@@ -93,6 +93,49 @@ pub(super) struct DocumentsClient<S: Storage> {
     extractor: Arc<dyn ExtractionService>,
     /// When embedding an upload last failed (see [`UPLOAD_EMBED_RETRY_AFTER`]).
     embed_failed_at: Mutex<Option<tokio::time::Instant>>,
+    /// The id of each upload under way, or published but not cached here yet,
+    /// by its content's [`checksum`] (see [`UploadsInFlight`]).
+    uploads_in_flight: UploadsInFlight,
+}
+
+/// The uploads [`Service::upload`]'s duplicate check can't find in storage
+/// yet, by their content's [`checksum`]: those under way, and those
+/// published until the consume job has cached them (or skipped them as
+/// duplicates), which during a long replay can take minutes. Without it the
+/// same content saved again meanwhile (a scraper re-run, a document two
+/// accounts share, a script finding it twice) is transcribed, embedded,
+/// classified and read by GLiNER again, all to be skipped once consumed.
+/// Plaintext-derived (a content hash), so in memory only, and cleared when
+/// sync stops (on logout) and starts again.
+type UploadsInFlight = Arc<Mutex<HashMap<String, Uuid>>>;
+
+/// An upload's entry in [`UploadsInFlight`], removed when dropped unless
+/// [`Self::keep`] is called once its event is published: the content was
+/// then never saved, so uploading it again mustn't be refused.
+struct InFlightUntilPublished<'a> {
+    uploads: &'a Mutex<HashMap<String, Uuid>>,
+    checksum: String,
+    document_id: Uuid,
+    published: bool,
+}
+
+impl InFlightUntilPublished<'_> {
+    fn keep(mut self) {
+        self.published = true;
+    }
+}
+
+impl Drop for InFlightUntilPublished<'_> {
+    fn drop(&mut self) {
+        if self.published {
+            return;
+        }
+        let mut uploads = self.uploads.lock().unwrap_or_else(PoisonError::into_inner);
+        // Only this upload's own: sync may have restarted meanwhile.
+        if uploads.get(&self.checksum) == Some(&self.document_id) {
+            uploads.remove(&self.checksum);
+        }
+    }
 }
 
 /// How long uploads skip embedding after it failed: failing usually means
@@ -175,6 +218,7 @@ impl<S: Storage> DocumentsClient<S> {
             ocr,
             extractor,
             embed_failed_at: Mutex::new(None),
+            uploads_in_flight: UploadsInFlight::default(),
         }
     }
 }
@@ -246,6 +290,33 @@ impl<S: Storage> DocumentsClient<S> {
             .await
             .with_context(|| format!("failed to read page {index}"))
             .map(Some)
+    }
+
+    /// Records an upload of the content whose [`checksum`] is `checksum` as
+    /// in flight, as document `document_id` (see [`UploadsInFlight`]), or
+    /// refuses it as a duplicate of the upload already in flight with the
+    /// same content. One refused for an upload that then fails isn't saved
+    /// this time: the next run saves it.
+    fn reserve_upload(
+        &self,
+        checksum: &str,
+        document_id: Uuid,
+    ) -> Result<InFlightUntilPublished<'_>> {
+        let mut uploads = self
+            .uploads_in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(&existing) = uploads.get(checksum) {
+            return Err(ErrorKind::DuplicateDocument(existing).into());
+        }
+        uploads.insert(checksum.to_string(), document_id);
+
+        Ok(InFlightUntilPublished {
+            uploads: &self.uploads_in_flight,
+            checksum: checksum.to_string(),
+            document_id,
+            published: false,
+        })
     }
 
     /// The folders synced to this device.
@@ -700,6 +771,10 @@ impl<S: Storage> Service for DocumentsClient<S> {
         {
             return Err(ErrorKind::DuplicateDocument(existing).into());
         }
+        // Then among those storage can't show yet, holding the content until
+        // it's published so the same content uploaded meanwhile is refused too.
+        let id = Uuid::now_v7();
+        let in_flight = self.reserve_upload(&checksum, id)?;
 
         let transcript = self
             .transcribe(&content)
@@ -707,7 +782,7 @@ impl<S: Storage> Service for DocumentsClient<S> {
             .await
             .context("failed to extract document transcript")
             .with_context(|| format!("failed to parse document {original_name:?}"))?;
-        let mut metadata = new_metadata(&content, &original_name, checksum, transcript);
+        let mut metadata = new_metadata(id, &content, &original_name, checksum, transcript);
         if let Some(name) = request.name {
             metadata.name = name;
         }
@@ -733,8 +808,6 @@ impl<S: Storage> Service for DocumentsClient<S> {
         if let Filing::Within(folders) = &filing {
             metadata.folder_id = folders.first().copied();
         }
-
-        let id = metadata.id;
 
         // Never part of the event: only handed over to this client's own
         // consumer, which may receive the event before `send` even returns,
@@ -777,6 +850,7 @@ impl<S: Storage> Service for DocumentsClient<S> {
         if let Some(cached) = cached {
             cached.keep();
         }
+        in_flight.keep();
         Ok(id)
     }
 
@@ -1070,8 +1144,22 @@ impl<S: Storage> Service for DocumentsClient<S> {
     }
 
     async fn start_sync(&self) -> Result<()> {
+        // What a previous account (or sync) left can't be in flight any more.
+        forget_uploads_in_flight(&self.uploads_in_flight);
+
         let on_document_change = self.on_document_change.clone();
+        let uploads_in_flight = self.uploads_in_flight.clone();
         let callback: Box<dyn FnMut(ChangelogEvent) + Send> = Box::new(move |event| {
+            // Called once the event is applied: the document is cached by
+            // now (or was skipped, its content being cached already), so the
+            // duplicate check finds it in storage from here on.
+            if matches!(event.event_type(), EventType::DocumentUploaded) {
+                let uploaded = event.subject_id();
+                uploads_in_flight
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .retain(|_, document_id| *document_id != uploaded);
+            }
             if let Some(on_document_change) = &on_document_change {
                 on_document_change(event);
             }
@@ -1082,6 +1170,8 @@ impl<S: Storage> Service for DocumentsClient<S> {
 
     fn stop_sync(&self) {
         self.changelog.stop_consume_job();
+        // On logout, before the next account's uploads.
+        forget_uploads_in_flight(&self.uploads_in_flight);
     }
 
     fn sync_progress(&self) -> SyncProgress {
@@ -1557,12 +1647,21 @@ fn checksum(content: &[u8]) -> String {
     crate::tools::hex::encode(&Sha256::digest(content))
 }
 
-/// Builds the [`Metadata`] of a freshly uploaded PDF `content`, originally
-/// named `original_name`, whose [`checksum`] is `checksum` and
-/// [`DocumentsClient::transcribe`]d text `transcript`: a new id, its name
-/// (the file name without extension), size and transcript. Its type, folder
-/// and attributes are left empty.
+/// Forgets every upload in `uploads` (see [`UploadsInFlight`]).
+fn forget_uploads_in_flight(uploads: &Mutex<HashMap<String, Uuid>>) {
+    uploads
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
+}
+
+/// Builds the [`Metadata`] of document `id`, a freshly uploaded PDF
+/// `content`, originally named `original_name`, whose [`checksum`] is
+/// `checksum` and [`DocumentsClient::transcribe`]d text `transcript`: its
+/// name (the file name without extension), size and transcript. Its type,
+/// folder and attributes are left empty.
 fn new_metadata(
+    id: Uuid,
     content: &[u8],
     original_name: &str,
     checksum: String,
@@ -1580,7 +1679,7 @@ fn new_metadata(
         .as_secs() as i64;
 
     Metadata {
-        id: Uuid::now_v7(),
+        id,
         original_name: original_name.to_string(),
         name,
         content_type: PDF_CONTENT_TYPE.to_string(),
@@ -1901,11 +2000,21 @@ mod tests {
         );
     }
 
+    /// What [`ChangelogService::start_consume_job`] hands each event to.
+    type ConsumeCallback = Box<dyn FnMut(ChangelogEvent) + Send>;
+
     /// A single `send` call recorded by [`RecordingChangelog`]:
     /// `(subject_id, change)`.
     type SentEvent = (Uuid, Change);
 
     impl RecordingChangelog {
+        /// Hands `event` to the consume job started last, as if it had just
+        /// been applied.
+        fn consume(&self, event: ChangelogEvent) {
+            let mut callback = self.callback.lock().unwrap();
+            callback.as_mut().expect("sync never started")(event);
+        }
+
         /// The one upload published: its document's id, content and
         /// metadata.
         fn upload(&self) -> (Uuid, Vec<u8>, Metadata) {
@@ -1937,6 +2046,9 @@ mod tests {
         hang_send: Option<Arc<tokio::sync::Notify>>,
         /// What `sync_progress` returns.
         progress: SyncProgress,
+        /// The callback the last `start_consume_job` was given (see
+        /// [`Self::consume`]).
+        callback: Mutex<Option<ConsumeCallback>>,
     }
 
     #[async_trait]
@@ -1971,6 +2083,7 @@ mod tests {
             for event in self.to_consume.lock().unwrap().drain(..) {
                 callback(event);
             }
+            *self.callback.lock().unwrap() = Some(callback);
             Ok(())
         }
 
@@ -2096,6 +2209,212 @@ mod tests {
         );
         assert_eq!(err.code(), crate::ErrorCode::DuplicateDocument);
         assert!(changelog.sent.lock().unwrap().is_empty());
+    }
+
+    /// Storage never holding the content uploaded, `uploads` times.
+    fn storage_for_new_uploads(uploads: usize) -> MockStorage {
+        let mut storage = MockStorage::new();
+        storage
+            .expect_find_document_by_checksum()
+            .times(uploads)
+            .returning(|_| Ok(None));
+        storage
+    }
+
+    /// An extractor expected to read exactly `times` uploads, finding no
+    /// attribute: each is a GLiNER run.
+    fn extracting(times: usize) -> Arc<dyn ExtractionService> {
+        let mut extractor = MockExtractionService::new();
+        extractor
+            .expect_extract()
+            .times(times)
+            .returning(|_, _| Ok(BTreeMap::new()));
+        Arc::new(extractor)
+    }
+
+    /// A client uploading through `storage` and `changelog`, without the
+    /// embedding model, reading attributes with `extractor`.
+    fn uploading_client(
+        storage: MockStorage,
+        changelog: Arc<RecordingChangelog>,
+        extractor: Arc<dyn ExtractionService>,
+    ) -> DocumentsClient<MockStorage> {
+        DocumentsClient::new(
+            storage,
+            changelog,
+            None,
+            accepting_attributes(),
+            unused_indexer(),
+            embedder_without_model(),
+            unused_cache(),
+            unused_classifier(),
+            no_folders(),
+            no_ocr(),
+            extractor,
+        )
+    }
+
+    #[tokio::test]
+    async fn upload_refuses_content_published_but_not_synced_yet_without_reading_it_again() {
+        let pdf = build_pdf("Montant : 42 €");
+        let changelog = Arc::new(RecordingChangelog::default());
+        let client = uploading_client(storage_for_new_uploads(2), changelog.clone(), extracting(1));
+
+        let id = client
+            .upload(UploadRequest::from_raw("a.pdf", pdf.clone()))
+            .await
+            .unwrap();
+        let err = client
+            .upload(UploadRequest::from_raw("again.pdf", pdf))
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(err.kind(), ErrorKind::DuplicateDocument(existing) if *existing == id),
+            "unexpected error: {err}"
+        );
+        assert_eq!(changelog.sent.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn upload_refuses_the_same_content_while_its_first_upload_is_under_way() {
+        let pdf = build_pdf("Montant : 42 €");
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let changelog = Arc::new(RecordingChangelog {
+            hang_send: Some(reached.clone()),
+            ..Default::default()
+        });
+        let client = uploading_client(storage_for_new_uploads(2), changelog.clone(), extracting(1));
+
+        let first = client.upload(UploadRequest::from_raw("a.pdf", pdf.clone()));
+        tokio::pin!(first);
+        tokio::select! {
+            () = reached.notified() => {}
+            result = &mut first => panic!("the first upload finished: {result:?}"),
+        }
+        let err = client
+            .upload(UploadRequest::from_raw("again.pdf", pdf))
+            .await
+            .unwrap_err();
+
+        let first_id = changelog.sent.lock().unwrap()[0].0;
+        assert!(
+            matches!(err.kind(), ErrorKind::DuplicateDocument(existing) if *existing == first_id),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_takes_content_again_once_its_upload_failed() {
+        let pdf = build_pdf("Montant : 42 €");
+        let changelog = Arc::new(RecordingChangelog {
+            fail_send: true,
+            ..Default::default()
+        });
+        let client = uploading_client(storage_for_new_uploads(2), changelog.clone(), extracting(2));
+
+        for name in ["a.pdf", "again.pdf"] {
+            let err = client
+                .upload(UploadRequest::from_raw(name, pdf.clone()))
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("failed to publish"), "{err}");
+        }
+        assert_eq!(changelog.sent.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn upload_takes_content_again_once_given_up_on() {
+        let pdf = build_pdf("Montant : 42 €");
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let changelog = Arc::new(RecordingChangelog {
+            hang_send: Some(reached.clone()),
+            ..Default::default()
+        });
+        let client = uploading_client(storage_for_new_uploads(2), changelog.clone(), extracting(2));
+
+        for name in ["a.pdf", "again.pdf"] {
+            // Dropped once it's publishing, as a stopped run does.
+            tokio::select! {
+                () = reached.notified() => {}
+                result = client.upload(UploadRequest::from_raw(name, pdf.clone())) => {
+                    panic!("the upload finished: {result:?}")
+                }
+            }
+        }
+        assert_eq!(changelog.sent.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn upload_leaves_the_duplicate_check_to_storage_once_its_event_is_consumed() {
+        let pdf = build_pdf("Montant : 42 €");
+        let changelog = Arc::new(RecordingChangelog::default());
+        // Storage never finds it: deleted since it was cached, say.
+        let client = uploading_client(storage_for_new_uploads(3), changelog.clone(), extracting(2));
+        client.start_sync().await.unwrap();
+
+        let id = client
+            .upload(UploadRequest::from_raw("a.pdf", pdf.clone()))
+            .await
+            .unwrap();
+        changelog.consume(super::super::FakeChangelogEvent::new().build());
+        let err = client
+            .upload(UploadRequest::from_raw("again.pdf", pdf.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), crate::ErrorCode::DuplicateDocument, "{err}");
+
+        changelog.consume(
+            super::super::FakeChangelogEvent::new()
+                .with_subject_id(id)
+                .build(),
+        );
+        client
+            .upload(UploadRequest::from_raw("once_more.pdf", pdf))
+            .await
+            .unwrap();
+
+        assert_eq!(changelog.sent.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn start_sync_forgets_the_uploads_in_flight() {
+        let pdf = build_pdf("Montant : 42 €");
+        let changelog = Arc::new(RecordingChangelog::default());
+        let client = uploading_client(storage_for_new_uploads(2), changelog.clone(), extracting(2));
+
+        client
+            .upload(UploadRequest::from_raw("a.pdf", pdf.clone()))
+            .await
+            .unwrap();
+        // As on login, whatever was published before.
+        client.start_sync().await.unwrap();
+        client
+            .upload(UploadRequest::from_raw("again.pdf", pdf))
+            .await
+            .unwrap();
+
+        assert_eq!(changelog.sent.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn stop_sync_forgets_the_uploads_in_flight() {
+        let pdf = build_pdf("Montant : 42 €");
+        let changelog = Arc::new(RecordingChangelog::default());
+        let client = uploading_client(storage_for_new_uploads(2), changelog.clone(), extracting(2));
+
+        client
+            .upload(UploadRequest::from_raw("a.pdf", pdf.clone()))
+            .await
+            .unwrap();
+        // As on logout: the next account's uploads aren't this one's.
+        client.stop_sync();
+        client
+            .upload(UploadRequest::from_raw("again.pdf", pdf))
+            .await
+            .unwrap();
+
+        assert_eq!(changelog.sent.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]

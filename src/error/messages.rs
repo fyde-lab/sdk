@@ -108,6 +108,14 @@ pub(super) fn user_message(code: ErrorCode, language: Language) -> &'static str 
             "The files document analysis needs can no longer be downloaded. Update the application.",
             "Les fichiers nécessaires à l'analyse des documents ne peuvent plus être téléchargés. Mettez l'application à jour.",
         ),
+        ErrorCode::McpServerPortUnavailable => (
+            "The local MCP server couldn't start: another application is already using its port. Choose another port.",
+            "Le serveur MCP local n'a pas pu démarrer : une autre application utilise déjà son port. Choisissez-en un autre.",
+        ),
+        ErrorCode::InvalidMcpToolArguments => (
+            "An assistant connected to the local MCP server sent a request that can't be carried out.",
+            "Un assistant connecté au serveur MCP local a envoyé une requête impossible à exécuter.",
+        ),
         ErrorCode::InvalidServerUrl => (
             "The server address is invalid.",
             "L'adresse du serveur est invalide.",
@@ -189,6 +197,7 @@ pub(super) fn user_message(code: ErrorCode, language: Language) -> &'static str 
             "This device doesn't know your username yet. Log out and sign in again to change your password.",
             "Cet appareil ne connaît pas encore votre nom d'utilisateur. Déconnectez-vous puis reconnectez-vous pour changer votre mot de passe.",
         ),
+        ErrorCode::NotSignedIn => ("Sign in first.", "Connectez-vous d'abord."),
         ErrorCode::UnsupportedDocumentExtension => (
             "This file type isn't supported. Only PDF files can be added.",
             "Ce type de fichier n'est pas pris en charge. Seuls les fichiers PDF peuvent être ajoutés.",
@@ -272,6 +281,18 @@ pub(super) fn user_message(code: ErrorCode, language: Language) -> &'static str 
         ErrorCode::ScriptNotInstalled => (
             "This account isn't set up on this device yet.",
             "Ce compte n'est pas encore configuré sur cet appareil.",
+        ),
+        ErrorCode::InvalidSourcesFile => (
+            "This isn't a Fyde sources file, or it's damaged.",
+            "Ce n'est pas un fichier de sources Fyde, ou il est abîmé.",
+        ),
+        ErrorCode::SourcesFileWrongPassword => (
+            "This password doesn't open this file. Check it, or ask whoever exported it.",
+            "Ce mot de passe n'ouvre pas ce fichier. Vérifiez-le, ou demandez-le à qui l'a exporté.",
+        ),
+        ErrorCode::SourcesFileTooNew => (
+            "This file was made by a newer version of Fyde: update the app to open it.",
+            "Ce fichier vient d'une version plus récente de Fyde : mettez l'application à jour pour l'ouvrir.",
         ),
         ErrorCode::InvalidInstallationLabel => (
             "An account name must be at most 60 characters long.",

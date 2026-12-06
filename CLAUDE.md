@@ -72,7 +72,8 @@ encrypts/decrypts, storage adapters (`storage_sqlite.rs`, `SqliteClient`) only r
 - Lua VMs are built only with `tools::sandbox::new_vm` and scripts loaded only with
   `sandbox::load_source`. Never use `Lua::new*` / `lua.load`, which would run precompiled bytecode.
 - Scraper reports never record request headers, request/download bodies, form values or
-  `fyde.input.ask` answers. Response bodies are recorded only with `debug_http_dump`. Every logged
+  `fyde.input.ask` answers. They always record `fyde.http`'s text response bodies and each page
+  `fyde.browser:open` loads, so a failed run's report shows what the site answered. Every logged
   or reported URL goes through `reports::redact_url`, and `reqwest` errors are recorded
   `without_url()`.
 - `allowed_domains` fails closed: an empty list allows no host, and an IP literal only matches
@@ -83,11 +84,15 @@ encrypts/decrypts, storage adapters (`storage_sqlite.rs`, `SqliteClient`) only r
   `Client::init` never waits on a download: `documents::start_model_loading` loads the embedding
   and OCR models in the background. GLiNER is never preloaded: a scraper run's setup or the first
   upload loads it, and it's unloaded once idle (`gliner.rs`). Unit tests that `init` a `Client`
-  pass a regular file as `models_dir`.
+  pass a regular file as `models_dir`. Every model run (a session's `run`, OCR's `predict`) goes
+  through `tools::onnx::exclusively`, so models take turns instead of each taking its threads.
 - Every `reqwest` client starts from `tools::http::client_builder` (rustls on `ring`). Keep
   `rustls`' default features off everywhere, or `aws-lc-rs` and its slow C build come back.
   Under `browser_emulation`, the default headers are `uagent`'s captured Firefox headers (pinned
   exactly). The SDK writes no header values itself.
+- The local MCP server (`domains/mcp`) serves plaintext: it listens on `127.0.0.1` only, every
+  request needs its bearer token, and `Host`/`Origin` are checked (DNS rebinding, web pages). Never
+  loosen one of these, nor add a tool that deletes without asking.
 - Never write to `documents_fts` (triggers maintain it). A new virtual table must support
   `'delete-all'` so `SqliteClient::wipe` can clear it.
 
@@ -157,6 +162,8 @@ methods, used behind `Arc<dyn Service>`), `models.rs`, `service.rs` and adapters
   (the model is held via `ModelHold`, then unloaded after `attribute_model_idle_timeout`),
   `thumbnail.rs` (drawn only by the background job; `thumbnail(id)` never draws). Transcription, embedding, classification and extraction run at upload, never
   on consumption. The transcript and attributes travel in the event; embeddings never do.
+  `upload` refuses as `DuplicateDocument`, before reading it, content already cached here or still
+  in flight (under way, or published and not consumed yet: `UploadsInFlight`).
 - **changelog** (crate-private): blind relay of encrypted events. The consume job materializes
   every other domain's state, checking the `previous_id` chain and recording applied events.
 - **folders**: validated locally, published as events, applied by a deterministic conflict
@@ -197,6 +204,21 @@ methods, used behind `Arc<dyn Service>`), `models.rs`, `service.rs` and adapters
   without the run's name (scrubbed from its log too) or start time
   (`reports::service::report_json`, at most 1 MiB).
   `crate::init_dev_scrapers` (for `../scripts`) runs scrapers without a `Client`.
+- **sources_file**: no transport. Exports installations (script, label, parameters, secrets
+  optional, folder as a path of names + top-level appearance) to an encrypted file (`crypto.rs`:
+  versioned header, Argon2id with bounded costs from the header, AES-256-GCM over the header as
+  AAD) and imports one: `open` checks each account against this vault (offered, already
+  installed by identifier, missing required parameters, folder levels matched case-insensitively),
+  `import` creates the missing folders (waiting for each to sync before a child or an install),
+  then enables and installs each account, going on past a refusal. The file never reaches the
+  server; its format is a wire format: never break version 1, bump the version instead.
+- **mcp**: the local MCP server (`rmcp` Streamable HTTP on `axum`) letting AI assistants on the
+  device search, read, organize and upload documents (`tools.rs`; no tool deletes). Enabled via
+  `Client::mcp().enable(port)` (needs a session); the port is a setting, the bearer token a
+  secret, and `Client::init` starts it again (`Lifecycle::resume`, never failing init).
+  `users`' `clear_local_state` shuts it down first. `http_server.rs` binds `127.0.0.1` only,
+  checks the token in constant time, and has `rmcp` refuse foreign `Host`s and any `Origin`.
+  Never log tool arguments or results.
 - **icons** (read-through cache, never revalidated), **settings** (callers' keys are prefixed
   `app.`), **server_state** (never fails), **usage** (never cached).
 

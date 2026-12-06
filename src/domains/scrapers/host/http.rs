@@ -257,13 +257,11 @@ fn record_redirects(recorder: &Recorder, method: &str, hops: &[RedirectHop]) {
 /// instead of demo-rust-fyde's private, per-run `Runtime`.
 ///
 /// Each call writes an `http_request` (or `error`) entry to `recorder` —
-/// method, url, status and timing only by default, never request header
-/// values, form/JSON body values, since those routinely carry
-/// credentials/session cookies. `options.debug_http_dump` (ported from
-/// `demo-rust-fyde`'s own opt-in dump, threaded here from `Service::run`'s
-/// `debug_http_dump` parameter) additionally records the *response* body
-/// for `get`/`post_form`/`post_json` (never the request side) — enable it
-/// only for a trusted, local debugging run.
+/// method, url, status and timing, plus the *response* body for
+/// `get`/`post_form`/`post_json` (never `download`'s), so a failed run's
+/// report shows what the site answered. Never request header values or
+/// form/JSON body values, since those routinely carry credentials/session
+/// cookies.
 ///
 /// `options.browser_emulation` controls whether requests carry a browser's
 /// navigation headers ([`browser_headers`], from the `uagent` crate's
@@ -321,7 +319,6 @@ pub(super) fn table(
         runtime,
         stop,
         allowed_domains,
-        debug_http_dump: options.debug_http_dump,
     });
 
     let http = lua.create_table()?;
@@ -417,7 +414,7 @@ pub(super) fn table(
             )
             .map_err(|err| download.record_error("http.download", &url, err))?;
 
-            // The body is never dumped here, even under `debug_http_dump`:
+            // The body is never recorded here, unlike `send_text`'s:
             // downloads are routinely binary (PDFs, images), which wouldn't
             // round-trip as JSON text anyway, unlike `get`/`post_form`'s
             // textual response bodies.
@@ -593,7 +590,6 @@ struct HttpHost {
     runtime: Handle,
     stop: StopSignal,
     allowed_domains: Arc<Vec<String>>,
-    debug_http_dump: bool,
 }
 
 impl HttpHost {
@@ -638,8 +634,8 @@ impl HttpHost {
 
     /// Sends `request` for `get`/`post_form`/`post_json` and returns its
     /// textual response as a `{status, url, body}` table, recording an
-    /// `http_request` entry (plus `form_fields`' names when given, and the
-    /// response body under `debug_http_dump`) or an `error` entry.
+    /// `http_request` entry (with the response body, plus `form_fields`'
+    /// names when given) or an `error` entry.
     fn send_text(
         &self,
         lua: &Lua,
@@ -667,14 +663,12 @@ impl HttpHost {
             "url": redact_url(url),
             "status": status,
             "duration_ms": started.elapsed().as_millis(),
+            "response_body": body.clone(),
         });
-        if let Value::Object(fields) = &mut entry {
-            if let Some(form_fields) = form_fields {
-                fields.insert("form_fields".into(), json!(form_fields));
-            }
-            if self.debug_http_dump {
-                fields.insert("response_body".into(), Value::String(body.clone()));
-            }
+        if let Some(form_fields) = form_fields
+            && let Value::Object(fields) = &mut entry
+        {
+            fields.insert("form_fields".into(), json!(form_fields));
         }
         self.recorder.record("http_request", entry);
         text_table(lua, status, final_url, body)
@@ -717,7 +711,6 @@ mod tests {
             runtime.handle().clone(),
             StopSignal::new(),
             &RunOptions {
-                debug_http_dump: false,
                 browser_emulation: true,
                 follow_redirects: true,
                 allowed_domains: vec!["allowed.example.com".to_string()],
@@ -790,7 +783,6 @@ mod tests {
             runtime.handle().clone(),
             StopSignal::new(),
             &RunOptions {
-                debug_http_dump: false,
                 browser_emulation: false,
                 follow_redirects: true,
                 // Allows the redirecting server's own host, but not the host
@@ -920,7 +912,6 @@ mod tests {
             runtime.handle().clone(),
             StopSignal::new(),
             &RunOptions {
-                debug_http_dump: false,
                 browser_emulation: false,
                 follow_redirects: true,
                 // Both servers are on 127.0.0.1 (just different ports, which
@@ -949,6 +940,11 @@ mod tests {
         assert_eq!(redirect.value["status"], 302);
         assert_eq!(redirect.value["from"], redirect_url.as_str());
         assert_eq!(redirect.value["to"], target_url.as_str());
+        let request = entries
+            .iter()
+            .find(|entry| entry.event == "http_request")
+            .expect("the request is recorded");
+        assert_eq!(request.value["response_body"], "hello");
     }
 
     /// Spawns a tiny local server that announces a longer body than it
@@ -990,7 +986,6 @@ mod tests {
             runtime.handle().clone(),
             StopSignal::new(),
             &RunOptions {
-                debug_http_dump: false,
                 browser_emulation: false,
                 follow_redirects: true,
                 allowed_domains: vec!["127.0.0.1".to_string()],
@@ -1032,7 +1027,6 @@ mod tests {
             runtime.handle().clone(),
             StopSignal::new(),
             &RunOptions {
-                debug_http_dump: false,
                 browser_emulation: true,
                 follow_redirects: true,
                 allowed_domains: vec!["127.0.0.1".to_string()],
@@ -1099,7 +1093,6 @@ mod tests {
             runtime.handle().clone(),
             StopSignal::new(),
             &RunOptions {
-                debug_http_dump: false,
                 browser_emulation: true,
                 follow_redirects: true,
                 allowed_domains: vec!["allowed.example.com".to_string()],

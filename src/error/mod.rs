@@ -78,6 +78,13 @@ macro_rules! for_each_error_code {
             /// version of the SDK expects them: retrying won't help, only
             /// an update will.
             ModelUnavailable = 1204,
+            /// The local MCP server couldn't listen on its port, which
+            /// another program is probably using already.
+            McpServerPortUnavailable = 1301,
+            /// A call to one of the local MCP server's tools had arguments
+            /// it can't act on (e.g. both or neither of a file's path and
+            /// content).
+            InvalidMcpToolArguments = 1302,
             /// The configured server URL is malformed.
             InvalidServerUrl = 2001,
             /// No connection could be established with the server.
@@ -136,6 +143,9 @@ macro_rules! for_each_error_code {
             /// (opened before the SDK cached it), so `change_password` can't
             /// verify the current password: the user must sign in again.
             UsernameUnknown = 3006,
+            /// The operation needs an open session on this device, and
+            /// there is none: the user must sign in first.
+            NotSignedIn = 3007,
             /// The document's file type isn't supported.
             UnsupportedDocumentExtension = 4001,
             /// A PDF document couldn't be read.
@@ -209,6 +219,13 @@ macro_rules! for_each_error_code {
             /// A script was installed with a value outside the choices one
             /// of its parameters is restricted to.
             InvalidScriptParameterChoice = 5013,
+            /// A file opened as a sources file isn't one, or is damaged.
+            InvalidSourcesFile = 5014,
+            /// A sources file's password doesn't open it.
+            SourcesFileWrongPassword = 5015,
+            /// A sources file was written by a newer version of Fyde than
+            /// this one can read.
+            SourcesFileTooNew = 5016,
         }
     };
 }
@@ -328,6 +345,12 @@ pub(crate) enum ErrorKind {
         script_id: uuid::Uuid,
         parameter: String,
     },
+    #[error("invalid sources file: {0}")]
+    InvalidSourcesFile(String),
+    #[error("the password doesn't open this sources file")]
+    SourcesFileWrongPassword,
+    #[error("sources file version {0} is newer than this SDK reads")]
+    SourcesFileTooNew(u8),
     #[error("invalid changelog event: {0}")]
     InvalidChangelogEvent(String),
     #[error("invalid document type: {0:?}")]
@@ -427,6 +450,16 @@ pub(crate) enum ErrorKind {
     OnnxRuntimeLoad(#[source] ort::LoadDynamicError),
     #[error("tokenizer error: {0}")]
     Tokenizer(#[source] tokenizers::Error),
+    #[error("the local MCP server can't listen on port {port}: {source}")]
+    McpServerPortUnavailable {
+        port: u16,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("invalid MCP tool arguments: {0}")]
+    InvalidMcpToolArguments(String),
+    #[error("not signed in on this device")]
+    NotSignedIn,
 }
 
 impl ErrorKind {
@@ -455,6 +488,9 @@ impl ErrorKind {
             ErrorKind::InvalidScriptParameterChoice { .. } => {
                 ErrorCode::InvalidScriptParameterChoice
             }
+            ErrorKind::InvalidSourcesFile(_) => ErrorCode::InvalidSourcesFile,
+            ErrorKind::SourcesFileWrongPassword => ErrorCode::SourcesFileWrongPassword,
+            ErrorKind::SourcesFileTooNew(_) => ErrorCode::SourcesFileTooNew,
             ErrorKind::InvalidChangelogEvent(_) => ErrorCode::InvalidChangelogEvent,
             ErrorKind::InvalidDocumentType(_) => ErrorCode::InvalidDocumentType,
             ErrorKind::DocumentNotFound(_) => ErrorCode::DocumentNotFound,
@@ -476,6 +512,9 @@ impl ErrorKind {
             ErrorKind::WeakPassword(_) => ErrorCode::WeakPassword,
             ErrorKind::InvalidRecoveryKey(_) => ErrorCode::InvalidRecoveryKey,
             ErrorKind::UsernameUnknown => ErrorCode::UsernameUnknown,
+            ErrorKind::NotSignedIn => ErrorCode::NotSignedIn,
+            ErrorKind::McpServerPortUnavailable { .. } => ErrorCode::McpServerPortUnavailable,
+            ErrorKind::InvalidMcpToolArguments(_) => ErrorCode::InvalidMcpToolArguments,
             ErrorKind::SessionExpired(_) => ErrorCode::SessionExpired,
             ErrorKind::Keystore(_) => ErrorCode::CredentialStore,
             ErrorKind::SecureStorageUnavailable => ErrorCode::SecureStorageUnavailable,

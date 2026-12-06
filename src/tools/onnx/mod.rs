@@ -8,6 +8,7 @@
 //! bare file name from the library search path.
 
 use std::path::Path;
+use std::sync::{Mutex, PoisonError};
 
 use ort::session::Session;
 use ort::session::builder::GraphOptimizationLevel;
@@ -37,6 +38,23 @@ pub(crate) fn tokenizer(path: &Path) -> Result<Tokenizer> {
     Tokenizer::from_file(path)
         .map_err(ErrorKind::Tokenizer)
         .with_context(|| format!("failed to load the tokenizer {}", path.display()))
+}
+
+/// Held while a model runs (see [`exclusively`]).
+static RUNNING: Mutex<()> = Mutex::new(());
+
+/// Runs `inference` (one run of an on-device model: an embedding, a GLiNER
+/// window, an OCR page) once no other model is running in this process, so
+/// they take turns rather than run side by side. Each already caps its own
+/// threads to half the cores (at most four): side by side, the embedder,
+/// GLiNER and OCR would take as many cores again each, during a scraper
+/// run's uploads, say. One run is short (at most a page or a window), so a
+/// search's query waits behind one at most. Process-wide on purpose, since
+/// the cores are: every [`crate::Client`] in the process shares it.
+pub(crate) fn exclusively<T>(inference: impl FnOnce() -> T) -> T {
+    // A run that panicked leaves nothing to repair: the lock guards no data.
+    let _running = RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
+    inference()
 }
 
 /// Loads the shared ONNX Runtime library, once: `ort` would otherwise load it
@@ -189,6 +207,38 @@ mod tests {
 
         assert_eq!(&**shape, &[3]);
         assert_eq!(values, &[1.0, 2.0, 3.0]);
+    }
+
+    #[test]
+    fn exclusively_never_runs_two_inferences_at_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let running = AtomicUsize::new(0);
+        let most = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..20 {
+                        exclusively(|| {
+                            let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                            most.fetch_max(now, Ordering::SeqCst);
+                            std::thread::sleep(std::time::Duration::from_micros(200));
+                            running.fetch_sub(1, Ordering::SeqCst);
+                        });
+                    }
+                });
+            }
+        });
+
+        assert_eq!(most.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn exclusively_returns_the_inferences_result_and_survives_one_that_panicked() {
+        let panicked = std::thread::spawn(|| exclusively(|| panic!("a model run panicked")));
+        assert!(panicked.join().is_err());
+
+        assert_eq!(exclusively(|| 42), 42);
     }
 
     #[test]
