@@ -6,7 +6,9 @@ use mockall::automock;
 use tonic::transport::Channel;
 
 use crate::domains::sessions::{Service as SessionsService, SessionsClient};
-use crate::{ErrorContext as _, Result};
+use uuid::Uuid;
+
+use crate::{ErrorContext as _, ErrorKind, Result};
 
 use super::{OpenSession, Role};
 
@@ -58,6 +60,14 @@ fn to_role(value: i32) -> Role {
     }
 }
 
+/// Parses the `session_id` a response opening a session names it by. Empty
+/// (a server too old to send one) or malformed is an invalid response.
+fn parse_session_id(session_id: &str) -> Result<Uuid> {
+    Uuid::parse_str(session_id).map_err(|err| {
+        ErrorKind::InvalidResponse(format!("invalid session id {session_id:?}: {err}")).into()
+    })
+}
+
 /// What the server's `FinishLogin` answered, once the credentials checked
 /// out. Its `Debug` output never shows the session token or the wrapped
 /// master key.
@@ -68,6 +78,8 @@ pub(super) enum FinishedLogin {
     /// export key (see [`super::crypto::unwrap_master_key`]).
     Succeeded {
         session_token: String,
+        /// The id of the session just opened.
+        session_id: Uuid,
         encrypted_master_key: Vec<u8>,
         role: Role,
     },
@@ -81,9 +93,12 @@ pub(super) enum FinishedLogin {
 impl std::fmt::Debug for FinishedLogin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            FinishedLogin::Succeeded { role, .. } => f
+            FinishedLogin::Succeeded {
+                session_id, role, ..
+            } => f
                 .debug_struct("Succeeded")
                 .field("session_token", &"[redacted]")
+                .field("session_id", session_id)
                 .field("encrypted_master_key", &"[redacted]")
                 .field("role", role)
                 .finish(),
@@ -117,8 +132,8 @@ pub(super) trait FydeClient: Send + Sync {
     /// `RegistrationUpload` for `username`, the master key encrypted
     /// client-side under a key derived from the OPAQUE export key, and the
     /// account's preferred interface language, and opens a session for
-    /// `device_name`, returning its session token alongside the newly
-    /// created account's role.
+    /// `device_name`, returning its session token and id alongside the
+    /// newly created account's role.
     async fn finish_registration(
         &self,
         username: &str,
@@ -126,7 +141,7 @@ pub(super) trait FydeClient: Send + Sync {
         device_name: &str,
         encrypted_master_key: &[u8],
         language: &str,
-    ) -> Result<(String, Role)>;
+    ) -> Result<(String, Uuid, Role)>;
 
     /// First step of logging in: forwards a serialized OPAQUE
     /// `CredentialRequest` for `username` and returns the server's
@@ -211,8 +226,8 @@ pub(super) trait FydeClient: Send + Sync {
     /// Second and final step of recovering `username`'s account: sends the
     /// serialized OPAQUE `RegistrationUpload` derived from the new password
     /// and the master key re-encrypted under its export key, and opens a
-    /// session for `device_name`, returning its token and the account's
-    /// role.
+    /// session for `device_name`, returning its token, its id and the
+    /// account's role.
     async fn finish_recovery(
         &self,
         username: &str,
@@ -220,7 +235,7 @@ pub(super) trait FydeClient: Send + Sync {
         opaque_upload: &[u8],
         encrypted_master_key: &[u8],
         device_name: &str,
-    ) -> Result<(String, Role)>;
+    ) -> Result<(String, Uuid, Role)>;
 
     /// First step of deleting the account behind the currently
     /// authenticated session: forwards a serialized OPAQUE
@@ -309,7 +324,7 @@ impl FydeClient for GrpcClient {
         device_name: &str,
         encrypted_master_key: &[u8],
         language: &str,
-    ) -> Result<(String, Role)> {
+    ) -> Result<(String, Uuid, Role)> {
         let request = self
             .sessions
             .authenticated_request(FinishRegistrationRequest {
@@ -328,8 +343,10 @@ impl FydeClient for GrpcClient {
             .await
             .context("failed to finish registration")?
             .into_inner();
+        let session_id = parse_session_id(&response.session_id)
+            .context("FinishRegistration named an invalid session")?;
 
-        Ok((response.session_token, to_role(response.role)))
+        Ok((response.session_token, session_id, to_role(response.role)))
     }
 
     async fn start_login(
@@ -387,6 +404,8 @@ impl FydeClient for GrpcClient {
         match response.result {
             Some(finish_login_response::Result::Succeeded(succeeded)) => {
                 Ok(FinishedLogin::Succeeded {
+                    session_id: parse_session_id(&succeeded.session_id)
+                        .context("FinishLogin named an invalid session")?,
                     session_token: succeeded.session_token,
                     encrypted_master_key: succeeded.encrypted_master_key,
                     role: to_role(succeeded.role),
@@ -588,7 +607,7 @@ impl FydeClient for GrpcClient {
         opaque_upload: &[u8],
         encrypted_master_key: &[u8],
         device_name: &str,
-    ) -> Result<(String, Role)> {
+    ) -> Result<(String, Uuid, Role)> {
         let request = self
             .sessions
             .authenticated_request(FinishRecoveryRequest {
@@ -607,8 +626,10 @@ impl FydeClient for GrpcClient {
             .await
             .context("failed to finish recovery")?
             .into_inner();
+        let session_id = parse_session_id(&response.session_id)
+            .context("FinishRecovery named an invalid session")?;
 
-        Ok((response.session_token, to_role(response.role)))
+        Ok((response.session_token, session_id, to_role(response.role)))
     }
 
     async fn start_delete_account(&self, opaque_request: &[u8]) -> Result<(String, Vec<u8>)> {
@@ -673,11 +694,29 @@ mod tests {
     }
 
     #[test]
+    fn parse_session_id_reads_a_canonical_uuid() {
+        let id = Uuid::now_v7();
+
+        assert_eq!(parse_session_id(&id.to_string()).unwrap(), id);
+    }
+
+    /// A server too old to name the session sends it empty.
+    #[test]
+    fn parse_session_id_rejects_an_empty_or_malformed_id() {
+        for session_id in ["", "not-a-uuid"] {
+            let err = parse_session_id(session_id).unwrap_err();
+
+            assert_eq!(err.code(), crate::ErrorCode::InvalidServerResponse);
+        }
+    }
+
+    #[test]
     fn login_outcomes_never_show_the_session_token_or_master_key_in_debug_output() {
         let finished = format!(
             "{:?}",
             FinishedLogin::Succeeded {
                 session_token: "secret-token".to_string(),
+                session_id: Uuid::now_v7(),
                 encrypted_master_key: b"secret-key".to_vec(),
                 role: Role::User,
             }

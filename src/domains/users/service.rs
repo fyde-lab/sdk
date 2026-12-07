@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use tonic::transport::Channel;
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::domains::documents::{EmbeddingCache, Service as DocumentsService};
@@ -22,8 +23,16 @@ use super::crypto::{
 use super::grpc_client::{FinishedLogin, FydeClient, GrpcClient};
 use super::{
     LANGUAGE_SETTING, LoginOutcome, OpenSession, PasswordAnalysis, PasswordStrength, ROLE_SETTING,
-    Role, Service, USERNAME_SETTING, decode_master_key, encode_master_key,
+    Role, SESSION_ID_SETTING, Service, USERNAME_SETTING, decode_master_key, encode_master_key,
 };
+
+/// The session the server just opened, as [`UsersClient::open_session`]
+/// persists it. No `Debug`: it carries the session token.
+#[derive(Clone, Copy)]
+struct OpenedSession<'a> {
+    token: &'a str,
+    id: Uuid,
+}
 
 /// Rates `password` with `passwd-strength`. Only its score and label are
 /// kept: the crate's patterns and suggestions are English-only prose, unfit
@@ -382,13 +391,13 @@ impl UsersClient {
     async fn open_session(
         &self,
         username: &str,
-        token: &str,
+        session: OpenedSession<'_>,
         raw_master_key: &[u8],
         role: Role,
         location: SecretLocation,
     ) -> Result<()> {
         if let Err(err) = self
-            .persist_session(username, token, raw_master_key, role, location)
+            .persist_session(username, session, raw_master_key, role, location)
             .await
         {
             if let Err(clear_err) = self.secrets.clear().await {
@@ -413,7 +422,7 @@ impl UsersClient {
     async fn persist_session(
         &self,
         username: &str,
-        token: &str,
+        session: OpenedSession<'_>,
         raw_master_key: &[u8],
         role: Role,
         location: SecretLocation,
@@ -435,8 +444,13 @@ impl UsersClient {
             .await
             .context("failed to persist username")?;
 
+        self.settings
+            .set(SESSION_ID_SETTING, &session.id.to_string())
+            .await
+            .context("failed to persist session id")?;
+
         self.sessions
-            .save_new_session(token, location)
+            .save_new_session(session.token, location)
             .await
             .context("failed to persist session token")
     }
@@ -490,7 +504,7 @@ impl Service for UsersClient {
         let (raw_master_key, wrapped_master_key) =
             generate_and_wrap_master_key(&export_key).context("failed to generate master key")?;
 
-        let (token, role) = self
+        let (token, session_id, role) = self
             .grpc
             .finish_registration(
                 username,
@@ -502,7 +516,11 @@ impl Service for UsersClient {
             .await
             .context("failed to finish registration")?;
 
-        self.open_session(username, &token, &raw_master_key, role, location)
+        let session = OpenedSession {
+            token: &token,
+            id: session_id,
+        };
+        self.open_session(username, session, &raw_master_key, role, location)
             .await
             .context("failed to open the new session locally")?;
 
@@ -547,7 +565,7 @@ impl Service for UsersClient {
                 }
             };
 
-        let (token, encrypted_master_key, role) = match self
+        let (token, session_id, encrypted_master_key, role) = match self
             .grpc
             .finish_login(&login_id, &opaque_upload, device_name, replace_session_id)
             .await
@@ -555,9 +573,10 @@ impl Service for UsersClient {
         {
             FinishedLogin::Succeeded {
                 session_token,
+                session_id,
                 encrypted_master_key,
                 role,
-            } => (session_token, encrypted_master_key, role),
+            } => (session_token, session_id, encrypted_master_key, role),
             // Nothing to persist: no session was opened.
             FinishedLogin::SessionLimitReached {
                 max_sessions,
@@ -576,7 +595,11 @@ impl Service for UsersClient {
         let raw_master_key = unwrap_master_key(&export_key, &wrapped_master_key)
             .context("failed to unwrap master key returned by the server")?;
 
-        self.open_session(username, &token, &raw_master_key, role, location)
+        let session = OpenedSession {
+            token: &token,
+            id: session_id,
+        };
+        self.open_session(username, session, &raw_master_key, role, location)
             .await
             .context("failed to open the new session locally")?;
 
@@ -827,7 +850,7 @@ impl Service for UsersClient {
         let new_wrapped_master_key = wrap_master_key(&raw_master_key, &export_key)
             .context("failed to wrap master key under the new export key")?;
 
-        let (token, role) = self
+        let (token, session_id, role) = self
             .grpc
             .finish_recovery(
                 username,
@@ -840,7 +863,11 @@ impl Service for UsersClient {
             .map_err(recovery_key_rejected)
             .context("failed to finish recovery")?;
 
-        self.open_session(username, &token, &raw_master_key, role, location)
+        let session = OpenedSession {
+            token: &token,
+            id: session_id,
+        };
+        self.open_session(username, session, &raw_master_key, role, location)
             .await
             .context("failed to open the new session locally")?;
 
@@ -1182,10 +1209,14 @@ mod tests {
             .into_bytes()
     }
 
+    /// The id of the session the server opens in these tests.
+    const SESSION_ID: Uuid = Uuid::from_u128(0x0193_0000_0000_7000_8000_0000_0000_0001);
+
     /// A successful `FinishLogin` answer carrying `encrypted_master_key`.
     fn succeeded(encrypted_master_key: Vec<u8>) -> FinishedLogin {
         FinishedLogin::Succeeded {
             session_token: "a-token".to_string(),
+            session_id: SESSION_ID,
             encrypted_master_key,
             role: Role::User,
         }
@@ -1204,7 +1235,7 @@ mod tests {
             .withf(|username, upload, device_name, _, _| {
                 username == "alice" && upload == b"the-upload" && device_name == "Pierre's iPhone"
             })
-            .returning(|_, _, _, _, _| Ok(("a-token".to_string(), Role::User)));
+            .returning(|_, _, _, _, _| Ok(("a-token".to_string(), SESSION_ID, Role::User)));
 
         let mut settings = MockSettingsService::new();
         let mut secrets = MockSecretsService::new();
@@ -1234,6 +1265,11 @@ mod tests {
         settings
             .expect_set()
             .withf(|key, value| key == USERNAME_SETTING && value == "alice")
+            .times(1)
+            .returning(|_, _| Ok(()));
+        settings
+            .expect_set()
+            .withf(|key, value| key == SESSION_ID_SETTING && *value == SESSION_ID.to_string())
             .times(1)
             .returning(|_, _| Ok(()));
 
@@ -1267,7 +1303,7 @@ mod tests {
         mock_grpc.expect_finish_registration().times(1).returning(
             move |_, _, _, encrypted_master_key, _| {
                 *capture.lock().unwrap() = Some(encrypted_master_key.to_vec());
-                Ok(("a-token".to_string(), Role::User))
+                Ok(("a-token".to_string(), SESSION_ID, Role::User))
             },
         );
 
@@ -1305,6 +1341,11 @@ mod tests {
             .withf(|key, value| key == USERNAME_SETTING && value == "alice")
             .times(1)
             .returning(|_, _| Ok(()));
+        settings
+            .expect_set()
+            .withf(|key, value| key == SESSION_ID_SETTING && *value == SESSION_ID.to_string())
+            .times(1)
+            .returning(|_, _| Ok(()));
 
         let client = client_with_deps(mock_grpc, opaque, settings, secrets);
         client
@@ -1337,7 +1378,7 @@ mod tests {
             .returning(|_, _| Ok(b"the-response".to_vec()));
         mock_grpc
             .expect_finish_registration()
-            .returning(|_, _, _, _, _| Ok(("a-token".to_string(), Role::User)));
+            .returning(|_, _, _, _, _| Ok(("a-token".to_string(), SESSION_ID, Role::User)));
 
         // Captures what `create` persists so it can be read back and
         // asserted on below, without a generic key/value store.
@@ -1377,6 +1418,11 @@ mod tests {
             .withf(|key, value| key == USERNAME_SETTING && value == "alice")
             .times(1)
             .returning(|_, _| Ok(()));
+        settings
+            .expect_set()
+            .withf(|key, value| key == SESSION_ID_SETTING && *value == SESSION_ID.to_string())
+            .times(1)
+            .returning(|_, _| Ok(()));
 
         let client = client_with_deps(mock_grpc, opaque, settings, secrets);
 
@@ -1408,7 +1454,7 @@ mod tests {
             .returning(|_, _| Ok(b"the-response".to_vec()));
         mock_grpc
             .expect_finish_registration()
-            .returning(|_, _, _, _, _| Ok(("a-token".to_string(), Role::User)));
+            .returning(|_, _, _, _, _| Ok(("a-token".to_string(), SESSION_ID, Role::User)));
 
         // Captures what `create` persists under `SESSION_TOKEN_SECRET` so
         // it can be read back and asserted on below.
@@ -1446,6 +1492,11 @@ mod tests {
         settings
             .expect_set()
             .withf(|key, value| key == USERNAME_SETTING && value == "alice")
+            .times(1)
+            .returning(|_, _| Ok(()));
+        settings
+            .expect_set()
+            .withf(|key, value| key == SESSION_ID_SETTING && *value == SESSION_ID.to_string())
             .times(1)
             .returning(|_, _| Ok(()));
 
@@ -1553,6 +1604,11 @@ mod tests {
             .withf(|key, value| key == USERNAME_SETTING && value == "alice")
             .times(1)
             .returning(|_, _| Ok(()));
+        settings
+            .expect_set()
+            .withf(|key, value| key == SESSION_ID_SETTING && *value == SESSION_ID.to_string())
+            .times(1)
+            .returning(|_, _| Ok(()));
 
         let client = client_with_deps(mock_grpc, opaque, settings, secrets);
 
@@ -1588,7 +1644,7 @@ mod tests {
             .returning(|_, _, _, _| Ok(succeeded(login_master_key())));
 
         let mut settings = MockSettingsService::new();
-        settings.expect_set().times(2).returning(|_, _| Ok(()));
+        settings.expect_set().times(3).returning(|_, _| Ok(()));
         let mut secrets = MockSecretsService::new();
         secrets
             .expect_is_secure_storage_available()
@@ -1646,7 +1702,7 @@ mod tests {
             .times(1)
             .returning(|_, _, _, _| Ok(succeeded(login_master_key())));
         let mut settings = MockSettingsService::new();
-        settings.expect_set().times(2).returning(|_, _| Ok(()));
+        settings.expect_set().times(3).returning(|_, _| Ok(()));
         let mut secrets = MockSecretsService::new();
         secrets
             .expect_is_secure_storage_available()
@@ -1700,7 +1756,7 @@ mod tests {
             .times(1)
             .returning(|_, _, _, _| Ok(succeeded(login_master_key())));
         let mut settings = MockSettingsService::new();
-        settings.expect_set().times(2).returning(|_, _| Ok(()));
+        settings.expect_set().times(3).returning(|_, _| Ok(()));
         let mut secrets = MockSecretsService::new();
         secrets
             .expect_is_secure_storage_available()
@@ -1832,6 +1888,11 @@ mod tests {
             .withf(|key, value| key == USERNAME_SETTING && value == "alice")
             .times(1)
             .returning(|_, _| Ok(()));
+        settings
+            .expect_set()
+            .withf(|key, value| key == SESSION_ID_SETTING && *value == SESSION_ID.to_string())
+            .times(1)
+            .returning(|_, _| Ok(()));
 
         let client = client_with_deps(mock_grpc, opaque, settings, secrets);
 
@@ -1901,6 +1962,11 @@ mod tests {
             .withf(|key, value| key == USERNAME_SETTING && value == "alice")
             .times(1)
             .returning(|_, _| Ok(()));
+        settings
+            .expect_set()
+            .withf(|key, value| key == SESSION_ID_SETTING && *value == SESSION_ID.to_string())
+            .times(1)
+            .returning(|_, _| Ok(()));
 
         let client = client_with_deps(mock_grpc, opaque, settings, secrets);
 
@@ -1967,6 +2033,11 @@ mod tests {
         settings
             .expect_set()
             .withf(|key, value| key == USERNAME_SETTING && value == "alice")
+            .times(1)
+            .returning(|_, _| Ok(()));
+        settings
+            .expect_set()
+            .withf(|key, value| key == SESSION_ID_SETTING && *value == SESSION_ID.to_string())
             .times(1)
             .returning(|_, _| Ok(()));
 
@@ -2130,7 +2201,7 @@ mod tests {
             .returning(|_, _| Ok(b"the-response".to_vec()));
         mock_grpc
             .expect_finish_registration()
-            .returning(|_, _, _, _, _| Ok(("a-token".to_string(), Role::User)));
+            .returning(|_, _, _, _, _| Ok(("a-token".to_string(), SESSION_ID, Role::User)));
         let mut settings = MockSettingsService::new();
         settings.expect_set().returning(|_, _| Ok(()));
         let mut secrets = secrets_without_session(false);
@@ -2167,7 +2238,7 @@ mod tests {
             .returning(|_, _| Ok(b"the-response".to_vec()));
         mock_grpc
             .expect_finish_registration()
-            .returning(|_, _, _, _, _| Ok(("a-token".to_string(), Role::User)));
+            .returning(|_, _, _, _, _| Ok(("a-token".to_string(), SESSION_ID, Role::User)));
         let mut settings = MockSettingsService::new();
         settings.expect_set().returning(|_, _| Ok(()));
         let mut secrets = secrets_without_session(true);
@@ -3447,7 +3518,7 @@ mod tests {
             .times(1)
             .returning(move |_, _, _, wrapped, _| {
                 *capture.lock().unwrap() = Some(wrapped.to_vec());
-                Ok(("a-token".to_string(), Role::User))
+                Ok(("a-token".to_string(), SESSION_ID, Role::User))
             });
 
         let mut secrets = secrets_without_session(true);
@@ -3475,6 +3546,11 @@ mod tests {
         settings
             .expect_set()
             .withf(|key, value| key == USERNAME_SETTING && value == "alice")
+            .times(1)
+            .returning(|_, _| Ok(()));
+        settings
+            .expect_set()
+            .withf(|key, value| key == SESSION_ID_SETTING && *value == SESSION_ID.to_string())
             .times(1)
             .returning(|_, _| Ok(()));
 
