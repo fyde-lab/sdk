@@ -57,6 +57,13 @@ pub(crate) const ROLE_SETTING: &str = "role";
 /// [`Service::change_password`] needn't be told it.
 pub(crate) const USERNAME_SETTING: &str = "username";
 
+/// The settings key under which the id of this device's session, as the
+/// server's `FinishRegistration`/`FinishLogin`/`FinishRecovery` response
+/// names it, is kept by `create`/`login`/`recover_account`: the changelog
+/// stamps the events this session publishes with it. Wiped with the rest of
+/// the local database when the session ends.
+pub(crate) const SESSION_ID_SETTING: &str = "session_id";
+
 /// A user account's privilege level, mirroring `users.v1.Role` in
 /// `../server/protos`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
