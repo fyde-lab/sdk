@@ -13,8 +13,8 @@ use super::models::LoggedEntry;
 /// where it left off across restarts instead of requiring the caller to
 /// track an id itself; the last seq applied from each session, so a
 /// replayed event is recognised (see [`super::models::Stamp`]); the index of
-/// consumed entries compaction plans from; and the last seq this device
-/// handed out.
+/// consumed entries compaction plans from; and this device's session id
+/// and the last seq it handed out.
 #[cfg_attr(test, automock)]
 #[async_trait]
 pub(crate) trait CursorStorage: Send + Sync {
@@ -58,4 +58,8 @@ pub(crate) trait CursorStorage: Send + Sync {
 
     /// Persists `seq` as the last seq this device handed out.
     async fn save_last_sent_seq(&self, seq: u64) -> Result<()>;
+    /// The id of this device's session, as `users` saved it when the
+    /// session opened, or `None` if it didn't (a session opened before it
+    /// saved one).
+    async fn session_id(&self) -> Result<Option<Uuid>>;
 }

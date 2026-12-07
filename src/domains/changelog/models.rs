@@ -310,11 +310,10 @@ pub struct ChangelogEvent {
 }
 
 /// Where an event comes in its session's own events. Every session (a
-/// login on a device) numbers the events it publishes 1, 2, 3…: `seq` is
-/// encrypted with the event, so the server can neither forge nor alter it.
-/// `session_id` is the server's, which records the session each entry came
-/// from (never reusing a session id, and keeping it once the session is
-/// closed). A consumer applies a session's events only in increasing
+/// login on a device) numbers the events it publishes 1, 2, 3…. Both
+/// `session_id` (the server's id for that session, which it never reuses,
+/// saved by `users` at sign-in) and `seq` are encrypted with the event, so
+/// the server can neither forge nor alter them. A consumer applies a session's events only in increasing
 /// `seq`: one at or below the last it applied from that session is a
 /// replay (the server serving an event again), and skipped. Gaps are
 /// allowed: a send that failed, or an entry pruned.

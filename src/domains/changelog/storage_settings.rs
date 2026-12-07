@@ -5,6 +5,7 @@ use sqlx::{SqliteConnection, SqlitePool};
 use uuid::Uuid;
 
 use crate::domains::settings::Service as SettingsService;
+use crate::domains::users::SESSION_ID_SETTING;
 use crate::{Error, ErrorContext as _, ErrorKind, Result};
 
 use super::models::{EventType, LoggedEntry};
@@ -20,7 +21,8 @@ const LAST_SENT_SEQ_KEY: &str = "changelog_last_sent_seq";
 
 /// A [`CursorStorage`] keeping the cursor in the SDK's local settings store
 /// (as its canonical UUID string representation), as well as the last seq
-/// this device handed out, and each session's last applied seq and the
+/// this device handed out (and reading its session id, which `users`
+/// saves there), and each session's last applied seq and the
 /// index of consumed entries in the local database's `changelog_sessions`
 /// and `changelog_entries` tables.
 pub(crate) struct LocalCursorStorage {
@@ -176,6 +178,22 @@ impl CursorStorage for LocalCursorStorage {
                 )
             })
     }
+
+    async fn session_id(&self) -> Result<Option<Uuid>> {
+        let value = self
+            .settings
+            .get(SESSION_ID_SETTING)
+            .await
+            .context("failed to fetch this device's session id from local settings")?;
+
+        value
+            .map(|value| {
+                Uuid::parse_str(&value).with_context(|| {
+                    format!("invalid session id {value:?} stored in local settings")
+                })
+            })
+            .transpose()
+    }
 }
 
 /// Adds `entry` to the `changelog_entries` index on `connection`.
@@ -287,6 +305,46 @@ mod tests {
             .unwrap();
 
         assert_eq!(storage.list_entries().await.unwrap(), vec![entries[1]]);
+    }
+
+    #[tokio::test]
+    async fn session_id_reads_the_one_users_saved() {
+        let session_id = Uuid::now_v7();
+        let mut settings = MockSettingsService::new();
+        settings
+            .expect_get()
+            .withf(|key| key == SESSION_ID_SETTING)
+            .returning(move |_| Ok(Some(session_id.to_string())));
+
+        let storage = storage(settings).await;
+
+        assert_eq!(storage.session_id().await.unwrap(), Some(session_id));
+    }
+
+    #[tokio::test]
+    async fn session_id_is_none_when_never_saved() {
+        let mut settings = MockSettingsService::new();
+        settings
+            .expect_get()
+            .withf(|key| key == SESSION_ID_SETTING)
+            .returning(|_| Ok(None));
+
+        let storage = storage(settings).await;
+
+        assert_eq!(storage.session_id().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn session_id_fails_with_context_on_a_malformed_value() {
+        let mut settings = MockSettingsService::new();
+        settings
+            .expect_get()
+            .withf(|key| key == SESSION_ID_SETTING)
+            .returning(|_| Ok(Some("not-a-uuid".to_string())));
+
+        let storage = storage(settings).await;
+
+        assert!(storage.session_id().await.unwrap_err().has_context());
     }
 
     #[tokio::test]

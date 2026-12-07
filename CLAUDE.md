@@ -176,8 +176,9 @@ methods, used behind `Arc<dyn Service>`), `models.rs`, `service.rs` and adapters
   `DocumentDeleted` for what's past it, only while sync is caught up. Deleting for good
   (`delete_permanently`, `empty_bin`) never frees the server's copy of the upload.
 - **changelog** (crate-private): blind relay of encrypted events. The consume job materializes
-  every other domain's state, applying each session's events (the server names the session
-  that recorded an entry) in increasing seq only (replays skipped, gaps allowed) and indexing
+  every other domain's state, applying each session's events (the session id and seq are
+  encrypted with each event, never taken from the server) in increasing seq only (replays
+  skipped, gaps allowed) and indexing
   every entry it consumes. A compaction job
   prunes dead entries on the server (`plan_compaction` holds the rules: never prune what a
   device behind could still need). Don't widen what's prunable without proving it.

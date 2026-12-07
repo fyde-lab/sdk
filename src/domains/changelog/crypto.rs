@@ -10,7 +10,7 @@ use crate::domains::secrets::{MASTER_KEY_SECRET, Service as SecretsService};
 use crate::domains::users::decode_master_key;
 use crate::{ErrorContext as _, ErrorKind, Result};
 
-use super::models::Change;
+use super::models::{Change, Stamp};
 
 /// Length in bytes of an AES-256 key (DEK or KEK).
 const KEY_LEN: usize = 32;
@@ -26,12 +26,14 @@ const TAG_LEN: usize = 16;
 const WRAPPED_KEY_LEN: usize = NONCE_LEN + KEY_LEN + TAG_LEN;
 
 /// The plaintext shape of a changelog event, MessagePack-serialized then
-/// encrypted as a whole. Mirrors [`super::ChangelogEvent`] minus `id` and
-/// the stamp's session (both the server's, sent alongside the encrypted
-/// blob in the clear): `seq` is the stamp's. MessagePack-encoded
-/// positionally: never reorder its fields.
+/// encrypted as a whole. Mirrors [`super::ChangelogEvent`] minus `id` (the
+/// server's, sent alongside the encrypted blob in the clear):
+/// `session_id` and `seq` are its [`Stamp`], encrypted so the server can
+/// alter neither. MessagePack-encoded positionally: never reorder its
+/// fields.
 #[derive(Deserialize)]
 struct EventPayload {
+    session_id: Uuid,
     seq: u64,
     subject_id: Uuid,
     change: Change,
@@ -40,6 +42,7 @@ struct EventPayload {
 /// [`EventPayload`], borrowing its change to serialize it.
 #[derive(Serialize)]
 struct EventPayloadRef<'a> {
+    session_id: Uuid,
     seq: u64,
     subject_id: Uuid,
     change: &'a Change,
@@ -144,7 +147,8 @@ fn aead_decrypt(key: &[u8; KEY_LEN], blob: &[u8]) -> Result<Zeroizing<Vec<u8>>> 
 /// used for document uploads before the documents service was folded into
 /// the changelog:
 ///
-/// 1. MessagePack-serializes `{seq, subject_id, change}`.
+/// 1. MessagePack-serializes `{session_id, seq, subject_id, change}`
+///    (`stamp`'s, then the rest).
 /// 2. Generates a fresh, random DEK and encrypts the serialized bytes under
 ///    it (AES-256-GCM, random nonce).
 /// 3. Wraps the DEK itself under a KEK (AES-256-GCM), so only the wrapped
@@ -154,12 +158,13 @@ fn aead_decrypt(key: &[u8; KEY_LEN], blob: &[u8]) -> Result<Zeroizing<Vec<u8>>> 
 /// server's `changelog` table has no separate column for the DEK.
 pub(super) async fn encrypt_event(
     secrets: &dyn SecretsService,
-    seq: u64,
+    stamp: Stamp,
     subject_id: Uuid,
     change: &Change,
 ) -> Result<Vec<u8>> {
     let payload = EventPayloadRef {
-        seq,
+        session_id: stamp.session_id,
+        seq: stamp.seq,
         subject_id,
         change,
     };
@@ -183,9 +188,9 @@ pub(super) async fn encrypt_event(
     Ok(encrypted_content)
 }
 
-/// The plaintext fields of a decrypted changelog event: its seq (see
-/// [`super::models::Stamp`]), its `subject_id` and [`Change`].
-pub(super) type DecryptedEvent = (u64, Uuid, Change);
+/// The plaintext fields of a decrypted changelog event: its [`Stamp`], its
+/// `subject_id` and [`Change`].
+pub(super) type DecryptedEvent = (Stamp, Uuid, Change);
 
 /// Decrypts an `encrypted_content` blob produced by [`encrypt_event`].
 pub(super) async fn decrypt_event(
@@ -212,7 +217,11 @@ pub(super) async fn decrypt_event(
     let payload: EventPayload =
         rmp_serde::from_slice(&bytes).context("failed to deserialize changelog event")?;
 
-    Ok((payload.seq, payload.subject_id, payload.change))
+    let stamp = Stamp {
+        session_id: payload.session_id,
+        seq: payload.seq,
+    };
+    Ok((stamp, payload.subject_id, payload.change))
 }
 
 #[cfg(test)]
@@ -222,8 +231,13 @@ mod tests {
     use crate::domains::secrets::MockService as MockSecretsService;
     use crate::domains::users::encode_master_key;
 
-    /// The seq events are encrypted with where it doesn't matter.
-    const SEQ: u64 = 3;
+    /// The stamp events are encrypted with where it doesn't matter.
+    fn stamp() -> Stamp {
+        Stamp {
+            session_id: Uuid::now_v7(),
+            seq: 3,
+        }
+    }
 
     /// A [`SecretsService`] fixture with a fixed raw master key set under
     /// [`MASTER_KEY_SECRET`], for exercising real KEK derivation
@@ -249,12 +263,14 @@ mod tests {
             metadata: FakeMetadata::new().build(),
         };
 
-        let encrypted = encrypt_event(&secrets, SEQ, subject_id, &change)
+        let stamp = stamp();
+
+        let encrypted = encrypt_event(&secrets, stamp, subject_id, &change)
             .await
             .unwrap();
 
         let decrypted = decrypt_event(&secrets, &encrypted).await.unwrap();
-        assert_eq!(decrypted, (SEQ, subject_id, change));
+        assert_eq!(decrypted, (stamp, subject_id, change));
     }
 
     #[tokio::test]
@@ -262,12 +278,14 @@ mod tests {
         let secrets = secrets_with_master_key();
         let subject_id = Uuid::now_v7();
 
-        let encrypted = encrypt_event(&secrets, SEQ, subject_id, &Change::DocumentDeleted)
+        let stamp = stamp();
+
+        let encrypted = encrypt_event(&secrets, stamp, subject_id, &Change::DocumentDeleted)
             .await
             .unwrap();
 
         let decrypted = decrypt_event(&secrets, &encrypted).await.unwrap();
-        assert_eq!(decrypted, (SEQ, subject_id, Change::DocumentDeleted));
+        assert_eq!(decrypted, (stamp, subject_id, Change::DocumentDeleted));
     }
 
     #[tokio::test]
@@ -284,16 +302,16 @@ mod tests {
             name: "Facture.pdf".to_string(),
         };
 
-        let upload = encrypt_event(&secrets, SEQ, Uuid::now_v7(), &upload)
+        let upload = encrypt_event(&secrets, stamp(), Uuid::now_v7(), &upload)
             .await
             .unwrap();
-        let rename = encrypt_event(&secrets, SEQ, Uuid::now_v7(), &rename)
+        let rename = encrypt_event(&secrets, stamp(), Uuid::now_v7(), &rename)
             .await
             .unwrap();
 
-        // The wrapped DEK, nonce and tag, then the seq, id, variant and
-        // name.
-        assert!(rename.len() < 170, "{} bytes", rename.len());
+        // The wrapped DEK, nonce and tag, then the session id, seq, id,
+        // variant and name.
+        assert!(rename.len() < 190, "{} bytes", rename.len());
         assert!(upload.len() > 2_000);
     }
 
@@ -301,7 +319,7 @@ mod tests {
     async fn decrypt_event_rejects_content_tampered_with_after_encryption() {
         let secrets = secrets_with_master_key();
         let subject_id = Uuid::now_v7();
-        let mut encrypted = encrypt_event(&secrets, SEQ, subject_id, &Change::DocumentDeleted)
+        let mut encrypted = encrypt_event(&secrets, stamp(), subject_id, &Change::DocumentDeleted)
             .await
             .unwrap();
         let last = encrypted.len() - 1;
@@ -315,12 +333,14 @@ mod tests {
         let secrets = secrets_with_master_key();
         #[derive(Serialize)]
         struct Other {
+            session_id: Uuid,
             seq: u64,
             subject_id: Uuid,
             change: &'static str,
         }
         let bytes = rmp_serde::to_vec(&Other {
-            seq: SEQ,
+            session_id: Uuid::now_v7(),
+            seq: 3,
             subject_id: Uuid::now_v7(),
             change: "SaveFolder",
         })
@@ -365,7 +385,7 @@ mod tests {
             .returning(|_| Ok(None));
         let subject_id = Uuid::now_v7();
 
-        let err = encrypt_event(&secrets, SEQ, subject_id, &Change::DocumentDeleted)
+        let err = encrypt_event(&secrets, stamp(), subject_id, &Change::DocumentDeleted)
             .await
             .unwrap_err();
 
