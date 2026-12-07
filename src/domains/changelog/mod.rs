@@ -11,16 +11,19 @@
 //! so the new version refetches everything; a `ScriptUninstalled` deletes
 //! its sessions, cookies and reports too.
 //!
-//! The server names the session that recorded each entry (it never reuses a
-//! session id, and keeps it once the session is closed). Every session
-//! numbers the events it publishes 1, 2, 3…, encrypted with each (`Stamp`;
-//! the count lives in settings, wiped with the session at logout): `send`
-//! saves the seq before sending, under a lock, so this session's events
-//! reach the server in order and no seq is handed out twice. The consume job
-//! applies a session's events in increasing seq only: one at or below the
-//! last applied from its session is a replay (the server serving an event
-//! again) and skipped. An entry the server names no session for fails to
-//! decode. Gaps are allowed (a failed send, an entry pruned), so a
+//! Every event is encrypted with a `Stamp`: the id of the session that
+//! published it (which `users` saves at sign-in; the server never reuses
+//! one) and the seq that session gave it, numbering its events 1, 2, 3… (the
+//! count lives in settings, wiped with the session at logout). Neither
+//! comes from the server, which can't alter them. A session opened before
+//! its id was saved can't publish until signed in again. `send` saves the
+//! seq before sending, under a lock, so this session's events reach the
+//! server in order and no seq is handed out twice. The consume job applies
+//! a session's events in increasing seq only: one at or below the last
+//! applied from its session is a replay (the server serving an event again)
+//! and skipped. The session the server says recorded an entry, if it names
+//! one, must be the encrypted one, or the entry fails to decode: the server
+//! misattributed it. Gaps are allowed (a failed send, an entry pruned), so a
 //! dropped event goes unnoticed: the server is trusted to deliver every
 //! event, in order. Another account's event fails to decrypt.
 //!

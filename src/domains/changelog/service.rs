@@ -33,26 +33,41 @@ impl ChangelogEvent {
             )
         })?;
 
-        // Set by the server from the session that recorded the entry: every
-        // entry carries one (empty only for entries recorded before the
-        // server kept it, which no client reads back).
-        let session_id = Uuid::parse_str(&proto.session_id).with_context(|| {
-            format!(
-                "invalid session id {:?} returned by server for changelog event {id}",
-                proto.session_id
-            )
-        })?;
-        let (seq, subject_id, change) = crypto::decrypt_event(secrets, &proto.encrypted_content)
+        let (stamp, subject_id, change) = crypto::decrypt_event(secrets, &proto.encrypted_content)
             .await
             .with_context(|| format!("failed to decrypt changelog event {id}"))?;
+        check_recorded_by(&proto.session_id, stamp.session_id)
+            .with_context(|| format!("changelog event {id} names the wrong session"))?;
 
         Ok(Self {
             id,
-            stamp: Stamp { session_id, seq },
+            stamp,
             subject_id,
             change,
         })
     }
+}
+
+/// Checks the session the server says recorded an entry (`recorded_by`, in
+/// the clear) against `encrypted_by`, the one encrypted with the event,
+/// which is what orders and dedupes it (see [`Stamp`]): the server can't
+/// alter that one, so any other session means it misattributed the entry.
+/// An empty `recorded_by` (the server naming none) passes: nothing relies
+/// on it.
+fn check_recorded_by(recorded_by: &str, encrypted_by: Uuid) -> Result<()> {
+    if recorded_by.is_empty() {
+        return Ok(());
+    }
+    let recorded_by = Uuid::parse_str(recorded_by)
+        .with_context(|| format!("invalid session id {recorded_by:?} returned by server"))?;
+    if recorded_by != encrypted_by {
+        return Err(ErrorKind::InvalidChangelogEvent(format!(
+            "the server says session {recorded_by} recorded it, but session {encrypted_by} \
+             encrypted it"
+        ))
+        .into());
+    }
+    Ok(())
 }
 
 /// Delay between reachability checks in [`ChangelogClient::consume_once`]
@@ -902,16 +917,26 @@ impl<
         let event_type = change.event_type();
         let _sending = self.send_lock.lock().await;
 
-        // The server stamps the entry with this session; local state is
-        // wiped with the session, so a new one numbers its events from 1.
+        // Saved by `users` when the session opened: a session opened before
+        // it was has none, and can't publish until signed in again.
+        let session_id = self
+            .cursor_storage
+            .session_id()
+            .await
+            .context("failed to read this device's session id")?
+            .ok_or_else(|| Error::from(ErrorKind::NotSignedIn))
+            .context("no session id saved for this device's session: sign in again")?;
+        // Local state is wiped with the session, so a new one numbers its
+        // events from 1.
         let seq = self
             .cursor_storage
             .last_sent_seq()
             .await
             .context("failed to read this device's last sent changelog seq")?
             + 1;
+        let stamp = Stamp { session_id, seq };
 
-        let encrypted_content = crypto::encrypt_event(&*self.secrets, seq, subject_id, change)
+        let encrypted_content = crypto::encrypt_event(&*self.secrets, stamp, subject_id, change)
             .await
             .context("failed to encrypt changelog event")?;
         if encrypted_content.len() > super::MAX_EVENT_BYTES {
@@ -1069,7 +1094,7 @@ mod tests {
     ) -> ProtoChangelogEvent {
         let encrypted_content = futures::executor::block_on(crypto::encrypt_event(
             &*fake_secrets(),
-            stamp.seq,
+            stamp,
             subject_id,
             change,
         ))
@@ -2624,6 +2649,96 @@ mod tests {
         assert_eq!(consumed, 0);
     }
 
+    /// A server serving an event under another session, e.g. to get a
+    /// replay past the seq check, is caught: the session encrypted with it
+    /// says who really published it.
+    #[tokio::test]
+    async fn consume_rejects_an_event_the_server_attributes_to_another_session() {
+        let proto = ProtoChangelogEvent {
+            session_id: Uuid::now_v7().to_string(),
+            ..stamped_proto_event(
+                Uuid::now_v7(),
+                Stamp {
+                    session_id: Uuid::now_v7(),
+                    seq: 1,
+                },
+                Uuid::now_v7(),
+                &Change::DocumentDeleted,
+            )
+        };
+        let client = client_streaming(vec![proto]);
+
+        let mut consumed = 0;
+        let err = client
+            .consume_once(&mut |_| consumed += 1)
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.code(), crate::ErrorCode::InvalidChangelogEvent);
+        assert_eq!(consumed, 0);
+    }
+
+    /// The session an event is ordered and deduped by is the one encrypted
+    /// with it, whether or not the server names one.
+    #[tokio::test]
+    async fn consume_orders_an_event_by_the_session_encrypted_with_it() {
+        let session_id = Uuid::now_v7();
+        let event_id = Uuid::now_v7();
+        let proto = ProtoChangelogEvent {
+            session_id: String::new(),
+            ..stamped_proto_event(
+                event_id,
+                Stamp { session_id, seq: 2 },
+                Uuid::now_v7(),
+                &Change::DocumentDeleted,
+            )
+        };
+
+        let mut mock_grpc = counting_grpc();
+        mock_grpc
+            .expect_consume_since()
+            .returning(move |_| Ok(futures::stream::iter(vec![Ok(proto.clone())]).boxed()));
+        let mut indexer = MockIndexer::new();
+        indexer
+            .expect_delete_document()
+            .times(1)
+            .returning(|_| Ok(()));
+        let mut cursor_storage = MockCursorStorage::new();
+        cursor_storage
+            .expect_get_cursor()
+            .returning(|| Ok(Uuid::nil()));
+        cursor_storage
+            .expect_last_seq()
+            .withf(move |session| *session == session_id)
+            .times(1)
+            .returning(|_| Ok(Some(1)));
+        cursor_storage
+            .expect_mark_applied()
+            .withf(move |_, session, seq| *session == session_id && *seq == 2)
+            .times(1)
+            .returning(|_, _, _| Ok(()));
+        cursor_storage.expect_save_cursor().returning(|_| Ok(()));
+        let client = ChangelogClient::new(
+            mock_grpc,
+            MockStorage::new(),
+            Arc::new(indexer),
+            MockScriptStorage::new(),
+            MockStateStorage::new(),
+            Arc::new(MockApplier::new()),
+            cursor_storage,
+            reachable_server_state(),
+            fake_secrets(),
+        );
+
+        let mut consumed = Vec::new();
+        client
+            .consume_once(&mut |event| consumed.push(event.id()))
+            .await
+            .unwrap();
+
+        assert_eq!(consumed, vec![event_id]);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn run_consume_loop_never_returns_and_retries_after_an_error() {
         use std::sync::atomic::{AtomicU32, Ordering};
@@ -3301,6 +3416,9 @@ mod tests {
             .returning(|_| Ok(Uuid::now_v7()));
         // No `expect_prune_entries()`: nothing is dead yet.
         let mut cursor_storage = MockCursorStorage::new();
+        cursor_storage
+            .expect_session_id()
+            .returning(|| Ok(Some(Uuid::now_v7())));
         cursor_storage.expect_last_sent_seq().returning(|| Ok(0));
         cursor_storage
             .expect_save_last_sent_seq()
@@ -3380,12 +3498,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn send_encrypts_the_event_with_this_sessions_next_seq() {
+    async fn send_encrypts_the_event_with_this_sessions_id_and_next_seq() {
         let document_id = Uuid::now_v7();
+        let session_id = Uuid::now_v7();
         let metadata = FakeMetadata::new().build();
 
         let mut sequence = mockall::Sequence::new();
         let mut cursor_storage = MockCursorStorage::new();
+        cursor_storage
+            .expect_session_id()
+            .times(1)
+            .returning(move || Ok(Some(session_id)));
         cursor_storage
             .expect_last_sent_seq()
             .times(1)
@@ -3411,7 +3534,7 @@ mod tests {
                 .unwrap();
                 decrypted
                     == (
-                        5,
+                        Stamp { session_id, seq: 5 },
                         document_id,
                         Change::DocumentUploaded {
                             content: b"body".to_vec(),
@@ -3438,6 +3561,9 @@ mod tests {
     #[tokio::test]
     async fn send_starts_at_seq_one_in_a_session_that_never_sent() {
         let mut cursor_storage = MockCursorStorage::new();
+        cursor_storage
+            .expect_session_id()
+            .returning(|| Ok(Some(Uuid::now_v7())));
         cursor_storage.expect_last_sent_seq().returning(|| Ok(0));
         cursor_storage
             .expect_save_last_sent_seq()
@@ -3448,12 +3574,12 @@ mod tests {
         mock_grpc
             .expect_record_event()
             .withf(|encrypted_content| {
-                let (seq, _, _) = futures::executor::block_on(crypto::decrypt_event(
+                let (stamp, _, _) = futures::executor::block_on(crypto::decrypt_event(
                     &*fake_secrets(),
                     encrypted_content,
                 ))
                 .unwrap();
-                seq == 1
+                stamp.seq == 1
             })
             .times(1)
             .returning(|_| Ok(Uuid::now_v7()));
@@ -3471,6 +3597,9 @@ mod tests {
         let last_sent = Arc::new(Mutex::new(1_u64));
         let mut cursor_storage = MockCursorStorage::new();
         let reading = last_sent.clone();
+        cursor_storage
+            .expect_session_id()
+            .returning(|| Ok(Some(Uuid::now_v7())));
         cursor_storage
             .expect_last_sent_seq()
             .returning(move || Ok(*reading.lock().unwrap()));
@@ -3499,11 +3628,31 @@ mod tests {
         assert_eq!(*last_sent.lock().unwrap(), 3);
     }
 
+    /// A session opened before `users` saved its id can't stamp its events:
+    /// nothing is sent and no seq is used up.
+    #[tokio::test]
+    async fn send_refuses_to_publish_without_a_saved_session_id() {
+        // No `expect_record_event()` nor `expect_save_last_sent_seq()`.
+        let mut cursor_storage = MockCursorStorage::new();
+        cursor_storage.expect_session_id().returning(|| Ok(None));
+        let client = sending_client(counting_grpc(), cursor_storage);
+
+        let err = client
+            .send(Uuid::now_v7(), &Change::DocumentDeleted)
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.code(), crate::ErrorCode::NotSignedIn);
+    }
+
     #[tokio::test]
     async fn send_refuses_an_event_larger_than_the_server_accepts() {
         // No `expect_record_event()` nor `expect_save_last_sent_seq()`: the
         // mocks panic if it reaches the transport layer, or uses up a seq.
         let mut cursor_storage = MockCursorStorage::new();
+        cursor_storage
+            .expect_session_id()
+            .returning(|| Ok(Some(Uuid::now_v7())));
         cursor_storage.expect_last_sent_seq().returning(|| Ok(0));
         let client = sending_client(counting_grpc(), cursor_storage);
 
