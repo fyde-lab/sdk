@@ -73,12 +73,15 @@ pub enum EventType {
 
 impl EventType {
     /// Every event type.
-    pub(crate) const ALL: [Self; 16] = [
+    pub(crate) const ALL: [Self; 19] = [
         Self::DocumentUploaded,
         Self::DocumentRenamed,
         Self::DocumentAttributesUpdated,
         Self::DocumentMoved,
         Self::DocumentDeleted,
+        Self::DocumentTrashed,
+        Self::DocumentRestored,
+        Self::BinRetentionChanged,
         Self::FolderCreated,
         Self::FolderRenamed,
         Self::FolderAppearanceChanged,
@@ -94,7 +97,11 @@ impl EventType {
 
     /// Whether this event is about a document (its `subject_id` is one).
     pub(crate) fn is_about_document(self) -> bool {
-        self.writes_document() || self == Self::DocumentDeleted
+        self.writes_document()
+            || matches!(
+                self,
+                Self::DocumentDeleted | Self::DocumentTrashed | Self::DocumentRestored
+            )
     }
 
     /// The name this event type is kept under in the local index of
@@ -107,6 +114,9 @@ impl EventType {
             Self::DocumentAttributesUpdated => "DocumentAttributesUpdated",
             Self::DocumentMoved => "DocumentMoved",
             Self::DocumentDeleted => "DocumentDeleted",
+            Self::DocumentTrashed => "DocumentTrashed",
+            Self::DocumentRestored => "DocumentRestored",
+            Self::BinRetentionChanged => "BinRetentionChanged",
             Self::FolderCreated => "FolderCreated",
             Self::FolderRenamed => "FolderRenamed",
             Self::FolderAppearanceChanged => "FolderAppearanceChanged",

@@ -168,7 +168,10 @@ pub(super) fn plan_compaction(entries: &[LoggedEntry], cached: &HashSet<Uuid>) -
     // Deterministic order for the deletions published.
     documents.sort_by_key(|(_, positions)| positions[0]);
     for (document, positions) in documents {
-        let (&last, earlier) = positions.split_last().expect("never empty");
+        // Never empty: a document is listed for its first entry.
+        let Some((&last, earlier)) = positions.split_last() else {
+            continue;
+        };
         if entries[last].event_type == EventType::DocumentDeleted {
             dead.extend(earlier.iter().map(|&position| entries[position].id));
             continue;
@@ -3038,6 +3041,34 @@ mod tests {
             CompactionPlan {
                 deletions: Vec::new(),
                 prunable: vec![upload, rename, mov],
+            }
+        );
+    }
+
+    /// A document in the bin is still held: none of its bin moves is
+    /// pruned, and nothing publishes a deletion for it, until it's deleted
+    /// for good. Then they go with the rest of its entries.
+    #[test]
+    fn plan_compaction_prunes_a_documents_bin_moves_only_once_it_is_deleted() {
+        let mut log = Log::new();
+        let trashed = Uuid::now_v7();
+        log.push(trashed, EventType::DocumentUploaded);
+        log.push(trashed, EventType::DocumentTrashed);
+        log.push(trashed, EventType::DocumentRestored);
+        log.push(trashed, EventType::DocumentTrashed);
+        let deleted = Uuid::now_v7();
+        let upload = log.push(deleted, EventType::DocumentUploaded);
+        let trash = log.push(deleted, EventType::DocumentTrashed);
+        log.push(deleted, EventType::DocumentDeleted);
+        log.push(Uuid::nil(), EventType::BinRetentionChanged);
+
+        let plan = plan_compaction(&log.0, &held(&[trashed]));
+
+        assert_eq!(
+            plan,
+            CompactionPlan {
+                deletions: Vec::new(),
+                prunable: vec![upload, trash],
             }
         );
     }
