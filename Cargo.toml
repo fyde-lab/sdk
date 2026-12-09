@@ -168,6 +168,9 @@ uuid = { version = "1.26.1", features = ["v4", "v5", "v7", "serde"] }
 # `domains/scrapers/host/mod.rs`'s `ensure_domain_allowed` parses URLs with
 # it (host extraction for the `fyde.http`/`fyde.browser` domain allowlist).
 url = "2.5.8"
+# Guesses a document's language from its transcript at upload
+# (`documents/language.rs`): trigram statistics, pure Rust, no model file.
+whatlang = "0.18.0"
 xdg = "2.5.2"
 # Wipes key material (master key, DEKs, KEKs, export and recovery keys) and
 # cached secrets from memory once dropped.
