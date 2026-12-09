@@ -73,6 +73,12 @@ mod embedder;
 mod embedding_cache;
 mod extraction;
 mod gliner;
+// Wired into `upload` by the change storing the language in `Metadata`.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "not called by the upload pipeline yet")
+)]
+mod language;
 mod models;
 mod service;
 mod storage;
