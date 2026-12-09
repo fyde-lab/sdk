@@ -42,8 +42,9 @@ enum Kind {
 /// An attribute looked for.
 struct Target {
     /// The name its value is stored under, or the prefix of its two names
-    /// for a [`Kind::Period`]: each a default attribute definition on the
-    /// server where one fits, with the type `kind` gives it.
+    /// for a [`Kind::Period`]: each a default attribute definition (see
+    /// `attributes::default_attributes`) where one fits, with the type
+    /// `kind` gives it.
     name: &'static str,
     kind: Kind,
     /// What GLiNER is asked to find: a short entity type works better than
@@ -499,6 +500,43 @@ mod tests {
     use super::*;
     use crate::ErrorKind;
     use crate::tools::models::ModelStore;
+
+    #[test]
+    fn every_target_named_after_a_default_has_its_type() {
+        use super::super::super::attributes::{AttributeType, default_attributes};
+
+        let defaults = default_attributes();
+        for class in [
+            &INVOICE,
+            &PAYSLIP,
+            &TAX_NOTICE,
+            &STATEMENT,
+            &HEALTH_REIMBURSEMENT,
+            &DONATION,
+            &GENERIC,
+        ] {
+            for target in class.targets {
+                let (names, r#type) = match target.kind {
+                    Kind::Amount => (vec![target.name.to_string()], AttributeType::Amount),
+                    Kind::Date => (vec![target.name.to_string()], AttributeType::Date),
+                    Kind::Period => (
+                        vec![
+                            format!("{}_start", target.name),
+                            format!("{}_end", target.name),
+                        ],
+                        AttributeType::Date,
+                    ),
+                    Kind::Year => (vec![target.name.to_string()], AttributeType::Integer),
+                    Kind::Text => (vec![target.name.to_string()], AttributeType::String),
+                };
+                for name in names {
+                    if let Some(default) = defaults.iter().find(|default| default.name() == name) {
+                        assert_eq!(default.r#type(), r#type, "{name}");
+                    }
+                }
+            }
+        }
+    }
 
     /// A span of `text` covering the first `needle` in it.
     fn span(text: &str, needle: &str, label: usize, score: f32) -> Span {

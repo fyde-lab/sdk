@@ -6,7 +6,10 @@ use futures::StreamExt;
 use tokio::sync::watch;
 use uuid::Uuid;
 
-use crate::domains::documents::{Document, Indexer, Storage as DocumentStorage};
+use crate::domains::documents::attributes::Storage as AttributeStorage;
+use crate::domains::documents::{
+    AttributeDefinition, Document, Indexer, Storage as DocumentStorage,
+};
 use crate::domains::folders::{Applier as FolderApplier, Folder, FolderPatch};
 use crate::domains::scrapers::StateStorage as ScraperStateStorage;
 use crate::domains::scripts::{InstalledScript, Storage as ScriptStorage};
@@ -245,6 +248,7 @@ pub(super) struct ChangelogClient<
     script_storage: S,
     scraper_state_storage: P,
     folders: Arc<dyn FolderApplier>,
+    attributes: Arc<dyn AttributeStorage>,
     cursor_storage: O,
     server_state: Arc<dyn ServerStateService>,
     secrets: Arc<dyn SecretsService>,
@@ -284,7 +288,8 @@ impl<
     /// materializes, `scraper_state_storage` to clear the saved session
     /// of an installation whose script changes version (and everything kept
     /// under an uninstalled one), `folders` to apply folder
-    /// events, `cursor_storage` to track its progress through the
+    /// events, `attributes` to save and delete the user's own attribute
+    /// definitions, `cursor_storage` to track its progress through the
     /// changelog, `server_state` to wait for the server to be reachable
     /// before opening a changelog stream, `secrets` to read the account
     /// master key [`crypto`] derives every event's KEK from. Assumes it's
@@ -298,6 +303,7 @@ impl<
         script_storage: S,
         scraper_state_storage: P,
         folders: Arc<dyn FolderApplier>,
+        attributes: Arc<dyn AttributeStorage>,
         cursor_storage: O,
         server_state: Arc<dyn ServerStateService>,
         secrets: Arc<dyn SecretsService>,
@@ -309,6 +315,7 @@ impl<
             script_storage,
             scraper_state_storage,
             folders,
+            attributes,
             cursor_storage,
             server_state,
             secrets,
@@ -580,6 +587,24 @@ impl<
             Change::FolderDeleted { contents } => self
                 .folders
                 .apply_delete(id, *contents, event.recorded_at())
+                .await
+                .with_context(applied),
+            Change::AttributeDefined {
+                name,
+                r#type,
+                description,
+            } => self
+                .attributes
+                .save_custom(&AttributeDefinition::custom(
+                    name.clone(),
+                    *r#type,
+                    description.clone(),
+                ))
+                .await
+                .with_context(applied),
+            Change::AttributeRemoved { name } => self
+                .attributes
+                .delete_custom(name)
                 .await
                 .with_context(applied),
         }
@@ -1009,7 +1034,9 @@ mod tests {
     };
     use std::collections::{BTreeMap, HashMap};
 
+    use crate::domains::documents::attributes::MockStorage as MockAttributeStorage;
     use crate::domains::documents::{Attribute, DocumentType, Metadata};
+    use crate::domains::documents::{AttributeDefinition as Definition, AttributeType};
     use crate::domains::folders::{
         FakeFolder, FolderAppearance, FolderColor, FolderContents, FolderIcon, MockApplier,
     };
@@ -1163,6 +1190,7 @@ mod tests {
             MockScriptStorage::new(),
             MockStateStorage::new(),
             Arc::new(MockApplier::new()),
+            Arc::new(MockAttributeStorage::new()),
             cursor_storage,
             reachable_server_state(),
             fake_secrets(),
@@ -1237,6 +1265,7 @@ mod tests {
             MockScriptStorage::new(),
             MockStateStorage::new(),
             Arc::new(MockApplier::new()),
+            Arc::new(MockAttributeStorage::new()),
             cursor_storage,
             reachable_server_state(),
             fake_secrets(),
@@ -1289,6 +1318,7 @@ mod tests {
             MockScriptStorage::new(),
             MockStateStorage::new(),
             Arc::new(MockApplier::new()),
+            Arc::new(MockAttributeStorage::new()),
             cursor_storage,
             reachable_server_state(),
             fake_secrets(),
@@ -1411,6 +1441,7 @@ mod tests {
             MockScriptStorage::new(),
             MockStateStorage::new(),
             Arc::new(MockApplier::new()),
+            Arc::new(MockAttributeStorage::new()),
             cursor_storage,
             reachable_server_state(),
             fake_secrets(),
@@ -1470,6 +1501,7 @@ mod tests {
             MockScriptStorage::new(),
             MockStateStorage::new(),
             Arc::new(MockApplier::new()),
+            Arc::new(MockAttributeStorage::new()),
             cursor_storage,
             reachable_server_state(),
             fake_secrets(),
@@ -1539,6 +1571,7 @@ mod tests {
             MockScriptStorage::new(),
             MockStateStorage::new(),
             Arc::new(MockApplier::new()),
+            Arc::new(MockAttributeStorage::new()),
             cursor_storage,
             reachable_server_state(),
             fake_secrets(),
@@ -1603,6 +1636,7 @@ mod tests {
             MockScriptStorage::new(),
             MockStateStorage::new(),
             Arc::new(MockApplier::new()),
+            Arc::new(MockAttributeStorage::new()),
             cursor_storage,
             Arc::new(server_state),
             fake_secrets(),
@@ -1680,6 +1714,7 @@ mod tests {
             script_storage,
             state_storage,
             Arc::new(MockApplier::new()),
+            Arc::new(MockAttributeStorage::new()),
             cursor_storage,
             reachable_server_state(),
             fake_secrets(),
@@ -1951,6 +1986,7 @@ mod tests {
             MockScriptStorage::new(),
             MockStateStorage::new(),
             Arc::new(folders),
+            Arc::new(MockAttributeStorage::new()),
             cursor_storage,
             reachable_server_state(),
             fake_secrets(),
@@ -2118,6 +2154,7 @@ mod tests {
             MockScriptStorage::new(),
             MockStateStorage::new(),
             Arc::new(MockApplier::new()),
+            Arc::new(MockAttributeStorage::new()),
             cursor_storage,
             reachable_server_state(),
             fake_secrets(),
@@ -2198,6 +2235,7 @@ mod tests {
                 MockScriptStorage::new(),
                 MockStateStorage::new(),
                 Arc::new(MockApplier::new()),
+                Arc::new(MockAttributeStorage::new()),
                 cursor_storage_consuming(event_id),
                 reachable_server_state(),
                 fake_secrets(),
@@ -2248,6 +2286,7 @@ mod tests {
             MockScriptStorage::new(),
             MockStateStorage::new(),
             Arc::new(MockApplier::new()),
+            Arc::new(MockAttributeStorage::new()),
             cursor_storage,
             reachable_server_state(),
             fake_secrets(),
@@ -2319,6 +2358,7 @@ mod tests {
                 MockScriptStorage::new(),
                 MockStateStorage::new(),
                 Arc::new(MockApplier::new()),
+                Arc::new(MockAttributeStorage::new()),
                 cursor_storage_consuming(event_id),
                 reachable_server_state(),
                 fake_secrets(),
@@ -2346,6 +2386,7 @@ mod tests {
             MockScriptStorage::new(),
             MockStateStorage::new(),
             Arc::new(MockApplier::new()),
+            Arc::new(MockAttributeStorage::new()),
             cursor_storage_consuming(event_id),
             reachable_server_state(),
             fake_secrets(),
@@ -2401,6 +2442,7 @@ mod tests {
             MockScriptStorage::new(),
             MockStateStorage::new(),
             Arc::new(MockApplier::new()),
+            Arc::new(MockAttributeStorage::new()),
             cursor_storage,
             reachable_server_state(),
             fake_secrets(),
@@ -2451,6 +2493,7 @@ mod tests {
             MockScriptStorage::new(),
             MockStateStorage::new(),
             Arc::new(MockApplier::new()),
+            Arc::new(MockAttributeStorage::new()),
             cursor_storage,
             reachable_server_state(),
             fake_secrets(),
@@ -2615,6 +2658,7 @@ mod tests {
             MockScriptStorage::new(),
             MockStateStorage::new(),
             Arc::new(MockApplier::new()),
+            Arc::new(MockAttributeStorage::new()),
             cursor_storage,
             reachable_server_state(),
             fake_secrets(),
@@ -2725,6 +2769,7 @@ mod tests {
             MockScriptStorage::new(),
             MockStateStorage::new(),
             Arc::new(MockApplier::new()),
+            Arc::new(MockAttributeStorage::new()),
             cursor_storage,
             reachable_server_state(),
             fake_secrets(),
@@ -2773,6 +2818,7 @@ mod tests {
             MockScriptStorage::new(),
             MockStateStorage::new(),
             Arc::new(MockApplier::new()),
+            Arc::new(MockAttributeStorage::new()),
             cursor_storage,
             reachable_server_state(),
             fake_secrets(),
@@ -2819,6 +2865,7 @@ mod tests {
             MockScriptStorage::new(),
             MockStateStorage::new(),
             Arc::new(MockApplier::new()),
+            Arc::new(MockAttributeStorage::new()),
             cursor_storage,
             reachable_server_state(),
             fake_secrets(),
@@ -2871,6 +2918,7 @@ mod tests {
             MockScriptStorage::new(),
             MockStateStorage::new(),
             Arc::new(MockApplier::new()),
+            Arc::new(MockAttributeStorage::new()),
             cursor_storage,
             reachable_server_state(),
             fake_secrets(),
@@ -2960,6 +3008,7 @@ mod tests {
             MockScriptStorage::new(),
             MockStateStorage::new(),
             Arc::new(MockApplier::new()),
+            Arc::new(MockAttributeStorage::new()),
             cursor_storage,
             reachable_server_state(),
             fake_secrets(),
@@ -2997,6 +3046,7 @@ mod tests {
             MockScriptStorage::new(),
             MockStateStorage::new(),
             Arc::new(MockApplier::new()),
+            Arc::new(MockAttributeStorage::new()),
             cursor_storage,
             reachable_server_state(),
             fake_secrets(),
@@ -3038,6 +3088,7 @@ mod tests {
             MockScriptStorage::new(),
             MockStateStorage::new(),
             Arc::new(MockApplier::new()),
+            Arc::new(MockAttributeStorage::new()),
             cursor_storage,
             reachable_server_state(),
             fake_secrets(),
@@ -3083,6 +3134,7 @@ mod tests {
             MockScriptStorage::new(),
             MockStateStorage::new(),
             Arc::new(MockApplier::new()),
+            Arc::new(MockAttributeStorage::new()),
             cursor_storage,
             reachable_server_state(),
             fake_secrets(),
@@ -3108,6 +3160,98 @@ mod tests {
         assert_eq!(streams_opened.load(Ordering::SeqCst), 1);
 
         client.stop_consume_job();
+    }
+
+    /// Consumes `change`, as the only event of a pass, against
+    /// `attributes`.
+    async fn consume_attribute_change(change: Change, attributes: MockAttributeStorage) {
+        let event_id = event_id_at(1_700_000_000);
+        let mut mock_grpc = counting_grpc();
+        let proto = change_proto_event(event_id, Uuid::now_v7(), &change);
+        mock_grpc
+            .expect_consume_since()
+            .returning(move |_| Ok(futures::stream::iter(vec![Ok(proto.clone())]).boxed()));
+        // No `MockStorage` nor `expect_prepare()` expectations: an
+        // attribute's events touch no document.
+        let client = ChangelogClient::new(
+            mock_grpc,
+            MockStorage::new(),
+            Arc::new(MockIndexer::new()),
+            MockScriptStorage::new(),
+            MockStateStorage::new(),
+            Arc::new(MockApplier::new()),
+            Arc::new(attributes),
+            cursor_storage_consuming(event_id),
+            reachable_server_state(),
+            fake_secrets(),
+        );
+
+        let mut received = Vec::new();
+        client
+            .consume_once(&mut |event| received.push(event))
+            .await
+            .unwrap();
+
+        assert_eq!(received.len(), 1, "{change:?}");
+        assert_eq!(received[0].event_type(), change.event_type());
+    }
+
+    #[tokio::test]
+    async fn consume_saves_the_users_own_attribute_an_attribute_defined_event_defines() {
+        let mut attributes = MockAttributeStorage::new();
+        attributes
+            .expect_save_custom()
+            .withf(|definition: &Definition| {
+                *definition
+                    == Definition::custom(
+                        "warranty_end".to_string(),
+                        AttributeType::Date,
+                        "When the warranty ends".to_string(),
+                    )
+            })
+            .times(1)
+            .returning(|_| Ok(()));
+
+        consume_attribute_change(
+            Change::AttributeDefined {
+                name: "warranty_end".to_string(),
+                r#type: AttributeType::Date,
+                description: "When the warranty ends".to_string(),
+            },
+            attributes,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn consume_deletes_the_users_own_attribute_an_attribute_removed_event_removes() {
+        let mut attributes = MockAttributeStorage::new();
+        attributes
+            .expect_delete_custom()
+            .withf(|name: &str| name == "warranty_end")
+            .times(1)
+            .returning(|_| Ok(()));
+
+        consume_attribute_change(
+            Change::AttributeRemoved {
+                name: "warranty_end".to_string(),
+            },
+            attributes,
+        )
+        .await;
+    }
+
+    #[test]
+    fn plan_compaction_leaves_attribute_events_alone() {
+        let mut log = Log::new();
+        let attribute = Uuid::now_v7();
+        log.push(attribute, EventType::AttributeDefined);
+        log.push(attribute, EventType::AttributeDefined);
+        log.push(attribute, EventType::AttributeRemoved);
+
+        let plan = plan_compaction(&log.0, &held(&[]));
+
+        assert_eq!(plan, CompactionPlan::default());
     }
 
     /// Builds a log of consumed entries, in order, for `plan_compaction`.
@@ -3347,6 +3491,7 @@ mod tests {
             MockScriptStorage::new(),
             MockStateStorage::new(),
             Arc::new(MockApplier::new()),
+            Arc::new(MockAttributeStorage::new()),
             cursor_storage,
             reachable_server_state(),
             fake_secrets(),
@@ -3491,6 +3636,7 @@ mod tests {
             MockScriptStorage::new(),
             MockStateStorage::new(),
             Arc::new(MockApplier::new()),
+            Arc::new(MockAttributeStorage::new()),
             cursor_storage,
             reachable_server_state(),
             fake_secrets(),
@@ -3705,6 +3851,7 @@ mod tests {
             MockScriptStorage::new(),
             MockStateStorage::new(),
             Arc::new(MockApplier::new()),
+            Arc::new(MockAttributeStorage::new()),
             cursor_storage,
             reachable_server_state(),
             fake_secrets(),
@@ -3766,6 +3913,7 @@ mod tests {
             MockScriptStorage::new(),
             MockStateStorage::new(),
             Arc::new(MockApplier::new()),
+            Arc::new(MockAttributeStorage::new()),
             cursor_storage,
             reachable_server_state(),
             fake_secrets(),

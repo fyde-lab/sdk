@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::domains::documents::{Attribute, DocumentType, Metadata};
+use crate::domains::documents::{Attribute, AttributeType, DocumentType, Metadata};
 use crate::domains::folders::{FolderAppearance, FolderContents};
 use crate::domains::scripts::Script;
 
@@ -69,11 +69,18 @@ pub enum EventType {
     /// `scripts::Service::uninstall_script`). Carries only the
     /// installation's id as `subject_id`.
     ScriptUninstalled,
+    /// The user defined an attribute of their own, or redefined one (see
+    /// `documents::attributes::Service::set`). Its `subject_id` is derived
+    /// from the attribute's name, which identifies it.
+    AttributeDefined,
+    /// The user removed an attribute of their own (see
+    /// `documents::attributes::Service::remove`).
+    AttributeRemoved,
 }
 
 impl EventType {
     /// Every event type.
-    pub(crate) const ALL: [Self; 19] = [
+    pub(crate) const ALL: [Self; 21] = [
         Self::DocumentUploaded,
         Self::DocumentRenamed,
         Self::DocumentAttributesUpdated,
@@ -93,6 +100,8 @@ impl EventType {
         Self::InstallationFolderChanged,
         Self::InstallationUpgraded,
         Self::ScriptUninstalled,
+        Self::AttributeDefined,
+        Self::AttributeRemoved,
     ];
 
     /// Whether this event is about a document (its `subject_id` is one).
@@ -128,6 +137,8 @@ impl EventType {
             Self::InstallationFolderChanged => "InstallationFolderChanged",
             Self::InstallationUpgraded => "InstallationUpgraded",
             Self::ScriptUninstalled => "ScriptUninstalled",
+            Self::AttributeDefined => "AttributeDefined",
+            Self::AttributeRemoved => "AttributeRemoved",
         }
     }
 
@@ -227,6 +238,16 @@ pub(crate) enum Change {
         script: Script,
     },
     ScriptUninstalled,
+    /// The whole definition: an attribute defined again replaces its type
+    /// and description.
+    AttributeDefined {
+        name: String,
+        r#type: AttributeType,
+        description: String,
+    },
+    AttributeRemoved {
+        name: String,
+    },
 }
 
 impl Change {
@@ -253,6 +274,8 @@ impl Change {
             Self::InstallationFolderChanged { .. } => EventType::InstallationFolderChanged,
             Self::InstallationUpgraded { .. } => EventType::InstallationUpgraded,
             Self::ScriptUninstalled => EventType::ScriptUninstalled,
+            Self::AttributeDefined { .. } => EventType::AttributeDefined,
+            Self::AttributeRemoved { .. } => EventType::AttributeRemoved,
         }
     }
 }
@@ -293,7 +316,9 @@ impl SyncProgress {
 /// A single recorded write, decrypted from the server's changelog.
 /// `subject_id` is the id of whatever the write is about, which depends on
 /// [`EventType`]: a document for the `Document*` events, a folder for the
-/// `Folder*` ones, a script installation for the others. Only a
+/// `Folder*` ones, an attribute's id (derived from its name) for the
+/// `Attribute*` ones, nil for `BinRetentionChanged` (the whole account),
+/// a script installation for the others. Only a
 /// `DocumentUploaded` event has a [`Self::content`] and [`Self::metadata`]:
 /// every other one carries just what its action changed.
 ///
@@ -549,6 +574,14 @@ mod tests {
                 script: FakeScript::new().build(),
             },
             Change::ScriptUninstalled,
+            Change::AttributeDefined {
+                name: "warranty_end".to_string(),
+                r#type: AttributeType::Date,
+                description: "When the warranty ends".to_string(),
+            },
+            Change::AttributeRemoved {
+                name: "warranty_end".to_string(),
+            },
         ]
     }
 
@@ -595,6 +628,8 @@ mod tests {
                 EventType::InstallationFolderChanged,
                 EventType::InstallationUpgraded,
                 EventType::ScriptUninstalled,
+                EventType::AttributeDefined,
+                EventType::AttributeRemoved,
             ]
         );
     }
