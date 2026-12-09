@@ -190,6 +190,15 @@ macro_rules! for_each_error_code {
             /// How long documents stay in the bin was set outside 1 to 365
             /// days.
             InvalidBinRetention = 4022,
+            /// No attribute of the user's own has this name (it may not have
+            /// synced to this device yet).
+            AttributeNotFound = 4023,
+            /// A default attribute can't be defined again nor removed: an
+            /// attribute of the user's own can't take its name.
+            DefaultAttribute = 4024,
+            /// The user already defined as many attributes of their own as
+            /// they can.
+            TooManyCustomAttributes = 4025,
             /// No such script.
             ScriptNotFound = 5001,
             /// A script was run without one of its required parameters.
@@ -363,6 +372,12 @@ pub(crate) enum ErrorKind {
     InvalidDocumentType(String),
     #[error("invalid document attribute: {0}")]
     InvalidAttribute(String),
+    #[error("no attribute of the user's own is named {0:?}")]
+    AttributeNotFound(String),
+    #[error("{0:?} is a default attribute")]
+    DefaultAttribute(String),
+    #[error("the user can't define more than {0} attributes of their own")]
+    TooManyCustomAttributes(usize),
     #[error("{what} is {size} bytes, over the {max} byte limit")]
     DocumentTooLarge {
         what: String,
@@ -511,6 +526,9 @@ impl ErrorKind {
             ErrorKind::InvalidFolderMove(_) => ErrorCode::InvalidFolderMove,
             ErrorKind::InvalidFolderAppearance(_) => ErrorCode::InvalidFolderAppearance,
             ErrorKind::InvalidAttribute(_) => ErrorCode::InvalidAttribute,
+            ErrorKind::AttributeNotFound(_) => ErrorCode::AttributeNotFound,
+            ErrorKind::DefaultAttribute(_) => ErrorCode::DefaultAttribute,
+            ErrorKind::TooManyCustomAttributes(_) => ErrorCode::TooManyCustomAttributes,
             ErrorKind::DocumentTooLarge { .. } => ErrorCode::DocumentTooLarge,
             ErrorKind::InvalidSearchQuery(_) => ErrorCode::InvalidSearchQuery,
             ErrorKind::InvalidScriptType(_) => ErrorCode::InvalidScriptType,

@@ -5,7 +5,8 @@
 //!
 //! The consume job replays from the persisted cursor, then tails live,
 //! materializing documents (through `documents::Indexer`), folders (through
-//! `folders::Applier`) and script installations, one event per action (see
+//! `folders::Applier`), script installations and the user's own attribute
+//! definitions (through `documents::attributes::Storage`), one event per action (see
 //! [`EventType`]). An installation event for another script version than
 //! the one saved first deletes that installation's saved scraper session,
 //! so the new version refetches everything; a `ScriptUninstalled` deletes
@@ -173,7 +174,8 @@ pub(crate) trait Service: Send + Sync {
 /// script installations into the `scripts` domain's `installed_scripts`
 /// table, clearing an installation's `scraper_sessions` row when its
 /// script changes version and all its scraper state when it's
-/// uninstalled), `settings`
+/// uninstalled, and the user's own attribute definitions into
+/// `documents::attributes`' `custom_attributes` table), `settings`
 /// to persist the changelog cursor consumed so far (see
 /// [`storage_settings::LocalCursorStorage`]), `secrets` to read the
 /// account master key `crypto` derives every event's KEK from, and `sessions` to
@@ -196,6 +198,7 @@ pub(crate) async fn init(
     let document_storage = documents::SqliteStorage::new(pool.clone());
     let script_storage = scripts::SqliteStorage::new(pool.clone());
     let scraper_state_storage = scrapers::StateSqliteStorage::new(pool.clone());
+    let attribute_storage = Arc::new(documents::attributes::SqliteStorage::new(pool.clone()));
     let cursor_storage = storage_settings::LocalCursorStorage::new(settings, pool);
     let client = service::ChangelogClient::new(
         grpc_client::GrpcClient::new(channel, sessions),
@@ -204,6 +207,7 @@ pub(crate) async fn init(
         script_storage,
         scraper_state_storage,
         folders,
+        attribute_storage,
         cursor_storage,
         server_state,
         secrets,

@@ -13,7 +13,7 @@ pub use domains::documents::{
     DEFAULT_SIMILAR_MIN_CONFIDENCE, Document, DocumentType, EventType, FacetCount, FolderFilter,
     Metadata, SearchFacets, SearchFilters, SearchOrder, SearchQuery, Service as DocumentsService,
     SetAttributeRequest, SimilarDocument, SyncProgress, THUMBNAIL_SIDE, Thumbnail, UploadRequest,
-    is_supported_document,
+    default_attributes, is_supported_document,
 };
 pub use domains::folders::{
     CreateFolderRequest, Folder, FolderAppearance, FolderColor, FolderContents, FolderIcon,
@@ -321,7 +321,8 @@ impl Client {
         );
         let sources_file = domains::sources_file::init(scripts.clone(), folders.clone());
         let usage = domains::usage::init(channel.clone(), sessions.clone());
-        let attributes = domains::documents::attributes::init(channel.clone(), sessions.clone());
+        let attributes =
+            domains::documents::attributes::init(sqlite.pool().clone(), changelog.clone());
         // Not a `BackgroundJobs` switch: off, documents would never leave
         // the bin on this device. Only publishes while sync is caught up.
         let bin_purge_job =

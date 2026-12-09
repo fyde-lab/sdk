@@ -45,8 +45,11 @@ encrypts/decrypts, storage adapters (`storage_sqlite.rs`, `SqliteClient`) only r
   are persisted by callers: **never renumber or reuse one**.
 
 **Wire formats: never break old events or older clients.**
-- `Attribute` variants (`AttributeWire`): never change or remove one. Add one only deliberately,
-  because older clients then fail to decode the whole metadata.
+- `Attribute` variants (`AttributeWire`) and `AttributeType`'s names: never change or remove one.
+  Add one only deliberately, because older clients then fail to decode the whole metadata (or
+  the `AttributeDefined` event).
+- Default attributes (`documents/attributes/defaults.rs`): never remove one nor change its type
+  or name, since documents and the user's own definitions refer to them by name.
 - `Metadata` is positional MessagePack (`MetadataWire`, which keeps slots for removed fields):
   never remove a field, and give new fields `#[serde(default)]`.
 - Changelog event payloads must keep decoding forever. `EventType` has one variant per action
@@ -156,7 +159,11 @@ methods, used behind `Arc<dyn Service>`), `models.rs`, `service.rs` and adapters
 - **documents**: no transport. Writes are changelog events, reads are the local cache (FTS5 +
   embeddings, hybrid search). Sub-modules: `attributes/` (typed values, `i64` minor units for
   amounts, never floats; anything needing filtering/sorting becomes a real `Metadata` field;
-  `retain_valid` drops what `check` would refuse, for extracted values), `transcript/` (PDF text
+  `retain_valid` drops what `check` would refuse, for extracted values; definitions never touch
+  the server: the defaults are compiled in (`defaults.rs`, public as `default_attributes`, the
+  one list clients and extraction use), the user's own ones (at most 100, never a default's
+  name) are `AttributeDefined`/`AttributeRemoved` events, keyed by name, applied to the local
+  `custom_attributes` table), `transcript/` (PDF text
   layer via `hayro`, OCR via `oar-ocr` for scanned pages; OCR never fails an upload),
   `classification/` (zero-shot type + content-based folder guess), `extraction/` (attribute
   values by `DocumentType`, found by GLiNER; never fails an upload), `embedder.rs`, `gliner.rs`

@@ -1,41 +1,76 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use async_trait::async_trait;
+use uuid::Uuid;
 
+use crate::domains::changelog::{Change, Service as ChangelogService};
 use crate::{ErrorContext as _, ErrorKind, Result};
 
-use super::grpc_client::FydeClient;
+use super::defaults::{DEFAULT_ATTRIBUTES, find_default};
+use super::storage::Storage;
 use super::{Attribute, AttributeDefinition, Service, SetAttributeRequest};
 
-/// The longest an attribute definition's description can be, in bytes —
-/// the same bound the server enforces.
-const MAX_DESCRIPTION_LEN: usize = 1024;
+/// The longest an attribute definition's description can be, in bytes.
+pub(super) const MAX_DESCRIPTION_LEN: usize = 1024;
 
-/// The default [`Service`] implementation: definitions come from the fyde
-/// server through an injected [`FydeClient`]; checking values against them
-/// happens here.
-pub(super) struct AttributesClient<C: FydeClient> {
-    client: C,
+/// The most attributes a user can define on top of the defaults: every
+/// definition is cached on each of their devices. Its wording, in
+/// `ErrorCode::TooManyCustomAttributes`'s messages, says this number.
+pub(super) const MAX_CUSTOM_ATTRIBUTES: usize = 100;
+
+/// What every attribute's changelog `subject_id` derives from (see
+/// [`subject_id`]). Never change it.
+const SUBJECT_NAMESPACE: Uuid = Uuid::from_u128(0x6f1d_2c8e_5a4b_4e0f_9b7d_3a2e_1c5f_8d90);
+
+/// The `subject_id` of the changelog events about the attribute `name`:
+/// derived from its name, which identifies it, so two devices defining the
+/// same name publish events about the same subject.
+fn subject_id(name: &str) -> Uuid {
+    Uuid::new_v5(&SUBJECT_NAMESPACE, name.as_bytes())
 }
 
-impl<C: FydeClient> AttributesClient<C> {
-    pub(super) fn new(client: C) -> Self {
-        Self { client }
+/// The default [`Service`] implementation: the defaults are compiled in
+/// (see `defaults.rs`), the user's own definitions are read from the
+/// injected [`Storage`], which the changelog's consume job fills, and
+/// changed by publishing events on `changelog`. Never reaches the server
+/// but to publish.
+pub(super) struct AttributesClient<S: Storage> {
+    storage: S,
+    changelog: Arc<dyn ChangelogService>,
+}
+
+impl<S: Storage> AttributesClient<S> {
+    pub(super) fn new(storage: S, changelog: Arc<dyn ChangelogService>) -> Self {
+        Self { storage, changelog }
+    }
+
+    /// The user's own definitions, by name, but those a default has taken
+    /// the name of since they were defined.
+    async fn list_custom(&self) -> Result<Vec<AttributeDefinition>> {
+        let mut custom = self
+            .storage
+            .list_custom()
+            .await
+            .context("failed to list the user's own attribute definitions")?;
+        custom.retain(|definition| find_default(&definition.name).is_none());
+        Ok(custom)
     }
 }
 
 #[async_trait]
-impl<C: FydeClient> Service for AttributesClient<C> {
+impl<S: Storage> Service for AttributesClient<S> {
     async fn list(&self) -> Result<Vec<AttributeDefinition>> {
-        self.client
-            .list_attributes()
-            .await
-            .context("failed to list attribute definitions")
+        let custom = self.list_custom().await?;
+
+        Ok(DEFAULT_ATTRIBUTES
+            .iter()
+            .map(|default| default.definition())
+            .chain(custom)
+            .collect())
     }
 
     async fn set(&self, request: SetAttributeRequest) -> Result<AttributeDefinition> {
-        // Checked here too, so an invalid request fails with
-        // `InvalidAttribute` before reaching the server.
         check_attribute_name(&request.name).context("failed to check the attribute's name")?;
         if request.description.len() > MAX_DESCRIPTION_LEN {
             return Err(ErrorKind::InvalidAttribute(format!(
@@ -44,17 +79,70 @@ impl<C: FydeClient> Service for AttributesClient<C> {
             ))
             .into());
         }
+        if find_default(&request.name).is_some() {
+            return Err(ErrorKind::DefaultAttribute(request.name).into());
+        }
 
-        let name = request.name.clone();
-        self.client
-            .set_attribute(request)
+        let custom = self
+            .list_custom()
             .await
-            .with_context(|| format!("failed to set attribute definition {name:?}"))
+            .with_context(|| format!("failed to look up attribute {:?}", request.name))?;
+        let definition = AttributeDefinition {
+            name: request.name,
+            r#type: request.r#type,
+            description: request.description,
+            is_default: false,
+        };
+        match custom.iter().find(|saved| saved.name == definition.name) {
+            // Nothing would change: nothing to publish.
+            Some(saved) if *saved == definition => return Ok(definition),
+            Some(_) => {}
+            None if custom.len() >= MAX_CUSTOM_ATTRIBUTES => {
+                return Err(ErrorKind::TooManyCustomAttributes(MAX_CUSTOM_ATTRIBUTES).into());
+            }
+            None => {}
+        }
+
+        self.changelog
+            .send(
+                subject_id(&definition.name),
+                &Change::AttributeDefined {
+                    name: definition.name.clone(),
+                    r#type: definition.r#type,
+                    description: definition.description.clone(),
+                },
+            )
+            .await
+            .with_context(|| format!("failed to publish attribute {:?}", definition.name))?;
+        Ok(definition)
+    }
+
+    async fn remove(&self, name: &str) -> Result<()> {
+        if find_default(name).is_some() {
+            return Err(ErrorKind::DefaultAttribute(name.to_string()).into());
+        }
+        let custom = self
+            .list_custom()
+            .await
+            .with_context(|| format!("failed to look up attribute {name:?}"))?;
+        if !custom.iter().any(|saved| saved.name == name) {
+            return Err(ErrorKind::AttributeNotFound(name.to_string()).into());
+        }
+
+        self.changelog
+            .send(
+                subject_id(name),
+                &Change::AttributeRemoved {
+                    name: name.to_string(),
+                },
+            )
+            .await
+            .with_context(|| format!("failed to publish the removal of attribute {name:?}"))
     }
 
     async fn check(&self, attributes: &BTreeMap<String, Attribute>) -> Result<()> {
         check_values(attributes).context("failed to check the attributes' values")?;
-        // Nothing to look up: spares a round trip for the many documents
+        // Nothing to look up: spares a database read for the many documents
         // carrying no attribute at all.
         if attributes.is_empty() {
             return Ok(());
@@ -63,7 +151,7 @@ impl<C: FydeClient> Service for AttributesClient<C> {
         let definitions = self
             .list()
             .await
-            .context("failed to fetch the attribute definitions to check attributes against")?;
+            .context("failed to list the attribute definitions to check attributes against")?;
         check_against_definitions(attributes, &definitions)
     }
 
@@ -81,7 +169,7 @@ impl<C: FydeClient> Service for AttributesClient<C> {
         let definitions = self
             .list()
             .await
-            .context("failed to fetch the attribute definitions to check attributes against")?;
+            .context("failed to list the attribute definitions to check attributes against")?;
         attributes.retain(|name, attribute| {
             check_against_definition(name, attribute, &definitions).is_ok()
         });
@@ -145,7 +233,7 @@ const MAX_SELECT_OPTIONS: usize = 64;
 
 /// Rejects attributes that are too many, or one that isn't valid on its
 /// own, whatever it's defined as: see [`check_attribute_name`] and
-/// [`check_attribute_value`]. Needs no server, unlike
+/// [`check_attribute_value`]. Needs no definition, unlike
 /// [`Service::check`](super::Service::check), which also checks them
 /// against the user's definitions — so the dev documents service, which has
 /// none, still rejects what can't ever be valid.
@@ -169,7 +257,7 @@ pub(crate) fn check_values(attributes: &BTreeMap<String, Attribute>) -> Result<(
 /// Rejects a name that isn't `snake_case` ASCII (a lowercase letter, then
 /// lowercase letters, digits or underscores), or is longer than
 /// [`MAX_ATTRIBUTE_NAME_LEN`].
-fn check_attribute_name(name: &str) -> Result<()> {
+pub(super) fn check_attribute_name(name: &str) -> Result<()> {
     let mut chars = name.chars();
     let is_snake_case = chars.next().is_some_and(|c| c.is_ascii_lowercase())
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
@@ -295,8 +383,11 @@ fn is_calendar_date(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
-    use crate::domains::documents::attributes::grpc_client::MockFydeClient;
+    use crate::domains::changelog::{ChangelogEvent, SyncProgress};
+    use crate::domains::documents::attributes::storage::MockStorage;
     use crate::domains::documents::attributes::{AttributeType, FakeAttributeDefinition};
 
     fn check_one(name: &str, attribute: Attribute) -> Result<()> {
@@ -416,12 +507,70 @@ mod tests {
         assert_invalid(check_one("status", select("o0", &options)));
     }
 
-    fn net_pay_definition() -> AttributeDefinition {
+    /// A changelog fake recording every sent event.
+    #[derive(Default)]
+    struct RecordingChangelog {
+        sent: Mutex<Vec<(Uuid, Change)>>,
+    }
+
+    #[async_trait]
+    impl ChangelogService for RecordingChangelog {
+        async fn ensure_master_key(&self) -> Result<()> {
+            Ok(())
+        }
+
+        async fn send(&self, subject_id: Uuid, change: &Change) -> Result<()> {
+            self.sent.lock().unwrap().push((subject_id, change.clone()));
+            Ok(())
+        }
+
+        async fn start_consume_job(
+            self: Arc<Self>,
+            _callback: Box<dyn FnMut(ChangelogEvent) + Send>,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        fn stop_consume_job(&self) {}
+
+        fn sync_progress(&self) -> SyncProgress {
+            SyncProgress::default()
+        }
+    }
+
+    /// A storage listing `custom` exactly once.
+    fn storing(custom: Vec<AttributeDefinition>) -> MockStorage {
+        let mut storage = MockStorage::new();
+        storage
+            .expect_list_custom()
+            .times(1)
+            .return_once(move || Ok(custom));
+        storage
+    }
+
+    fn client(storage: MockStorage) -> (AttributesClient<MockStorage>, Arc<RecordingChangelog>) {
+        let changelog = Arc::new(RecordingChangelog::default());
+        (AttributesClient::new(storage, changelog.clone()), changelog)
+    }
+
+    fn sent(changelog: &RecordingChangelog) -> Vec<(Uuid, Change)> {
+        changelog.sent.lock().unwrap().clone()
+    }
+
+    fn warranty_end() -> AttributeDefinition {
         FakeAttributeDefinition::new()
-            .with_name("net_pay")
-            .with_type(AttributeType::Amount)
-            .with_is_default(true)
+            .with_name("warranty_end")
+            .with_type(AttributeType::Date)
+            .with_description("When the warranty ends")
             .build()
+    }
+
+    fn warranty_end_request() -> SetAttributeRequest {
+        SetAttributeRequest {
+            name: "warranty_end".to_string(),
+            r#type: AttributeType::Date,
+            description: "When the warranty ends".to_string(),
+        }
     }
 
     fn amount() -> Attribute {
@@ -431,61 +580,111 @@ mod tests {
         }
     }
 
+    fn assert_code(result: Result<impl std::fmt::Debug>, code: crate::ErrorCode) {
+        assert_eq!(result.unwrap_err().code(), code);
+    }
+
+    #[tokio::test]
+    async fn list_returns_the_defaults_in_order_then_the_users_own() {
+        let mileage = FakeAttributeDefinition::new().with_name("mileage").build();
+        let (client, _) = client(storing(vec![mileage.clone(), warranty_end()]));
+
+        let listed = client.list().await.unwrap();
+
+        let defaults = super::super::default_attributes();
+        assert_eq!(listed[..defaults.len()], defaults[..]);
+        assert_eq!(listed[defaults.len()..], [mileage, warranty_end()]);
+    }
+
+    #[tokio::test]
+    async fn list_hides_an_own_definition_a_default_has_taken_the_name_of() {
+        let shadowed = FakeAttributeDefinition::new()
+            .with_name("net_pay")
+            .with_type(AttributeType::Integer)
+            .build();
+        let (client, _) = client(storing(vec![shadowed]));
+
+        let listed = client.list().await.unwrap();
+
+        let net_pay: Vec<_> = listed.iter().filter(|d| d.name() == "net_pay").collect();
+        assert_eq!(net_pay.len(), 1);
+        assert!(net_pay[0].is_default());
+        assert_eq!(net_pay[0].r#type(), AttributeType::Amount);
+    }
+
+    #[tokio::test]
+    async fn list_fails_with_context_when_storage_does() {
+        let mut storage = MockStorage::new();
+        storage
+            .expect_list_custom()
+            .times(1)
+            .return_once(|| Err(ErrorKind::InvalidAttribute("unreadable".into()).into()));
+
+        let err = client(storage).0.list().await.unwrap_err();
+
+        assert!(err.has_context());
+    }
+
     #[tokio::test]
     async fn check_accepts_attributes_matching_their_definition_or_undefined() {
-        let mut client = MockFydeClient::new();
-        client
-            .expect_list_attributes()
-            .times(1)
-            .return_once(|| Ok(vec![net_pay_definition()]));
+        let (client, _) = client(storing(vec![warranty_end()]));
         let attributes = BTreeMap::from([
             ("net_pay".to_string(), amount()),
+            (
+                "warranty_end".to_string(),
+                Attribute::Date("2028-01-31".to_string()),
+            ),
             (
                 "free_text".to_string(),
                 Attribute::String("anything".to_string()),
             ),
         ]);
 
-        AttributesClient::new(client)
-            .check(&attributes)
-            .await
-            .unwrap();
+        client.check(&attributes).await.unwrap();
     }
 
     #[tokio::test]
-    async fn check_rejects_an_attribute_of_another_type_than_its_definition() {
-        let mut client = MockFydeClient::new();
-        client
-            .expect_list_attributes()
-            .times(1)
-            .return_once(|| Ok(vec![net_pay_definition()]));
+    async fn check_rejects_an_attribute_of_another_type_than_a_default_definition() {
+        let (client, _) = client(storing(Vec::new()));
         let attributes = BTreeMap::from([("net_pay".to_string(), Attribute::Float(2150.5))]);
 
-        let err = AttributesClient::new(client)
-            .check(&attributes)
-            .await
-            .unwrap_err();
-
-        assert_eq!(err.code(), crate::ErrorCode::InvalidAttribute);
+        assert_code(
+            client.check(&attributes).await,
+            crate::ErrorCode::InvalidAttribute,
+        );
     }
 
     #[tokio::test]
-    async fn check_rejects_an_invalid_value_without_listing_definitions() {
-        // No `expect_list_attributes()`: the server must never be reached.
+    async fn check_rejects_an_attribute_of_another_type_than_the_users_definition() {
+        let (client, _) = client(storing(vec![warranty_end()]));
+        let attributes = BTreeMap::from([(
+            "warranty_end".to_string(),
+            Attribute::String("soon".to_string()),
+        )]);
+
+        assert_code(
+            client.check(&attributes).await,
+            crate::ErrorCode::InvalidAttribute,
+        );
+    }
+
+    #[tokio::test]
+    async fn check_rejects_an_invalid_value_without_reading_definitions() {
+        // No `expect_list_custom()`: storage must never be read.
+        let (client, _) = client(MockStorage::new());
         let attributes = BTreeMap::from([("Net Pay".to_string(), amount())]);
 
-        let err = AttributesClient::new(MockFydeClient::new())
-            .check(&attributes)
-            .await
-            .unwrap_err();
-
-        assert_eq!(err.code(), crate::ErrorCode::InvalidAttribute);
+        assert_code(
+            client.check(&attributes).await,
+            crate::ErrorCode::InvalidAttribute,
+        );
     }
 
     #[tokio::test]
-    async fn check_never_lists_definitions_for_no_attributes() {
-        // No `expect_list_attributes()`: the server must never be reached.
-        AttributesClient::new(MockFydeClient::new())
+    async fn check_never_reads_definitions_for_no_attributes() {
+        // No `expect_list_custom()`: storage must never be read.
+        client(MockStorage::new())
+            .0
             .check(&BTreeMap::new())
             .await
             .unwrap();
@@ -493,14 +692,12 @@ mod tests {
 
     #[tokio::test]
     async fn retain_valid_drops_each_invalid_attribute_and_keeps_the_others() {
-        let mut client = MockFydeClient::new();
-        client
-            .expect_list_attributes()
-            .times(1)
-            .return_once(|| Ok(vec![net_pay_definition()]));
+        let (client, _) = client(storing(vec![warranty_end()]));
         let attributes = BTreeMap::from([
-            // Not the type its definition expects.
+            // Not the type its default definition expects.
             ("net_pay".to_string(), Attribute::Float(2150.5)),
+            // Not the type the user's definition expects.
+            ("warranty_end".to_string(), Attribute::Integer(2028)),
             // Invalid on its own.
             ("Net Pay".to_string(), amount()),
             (
@@ -511,10 +708,7 @@ mod tests {
             ("issuer".to_string(), Attribute::String("Exemple".into())),
         ]);
 
-        let valid = AttributesClient::new(client)
-            .retain_valid(attributes)
-            .await
-            .unwrap();
+        let valid = client.retain_valid(attributes).await.unwrap();
 
         assert_eq!(
             valid,
@@ -527,19 +721,12 @@ mod tests {
 
     #[tokio::test]
     async fn retain_valid_keeps_no_more_attributes_than_a_document_can_carry() {
-        let mut client = MockFydeClient::new();
-        client
-            .expect_list_attributes()
-            .times(1)
-            .return_once(|| Ok(Vec::new()));
+        let (client, _) = client(storing(Vec::new()));
         let attributes: BTreeMap<String, Attribute> = (0..=MAX_ATTRIBUTES)
             .map(|i| (format!("attribute_{i:03}"), Attribute::Integer(1)))
             .collect();
 
-        let valid = AttributesClient::new(client)
-            .retain_valid(attributes)
-            .await
-            .unwrap();
+        let valid = client.retain_valid(attributes).await.unwrap();
 
         assert_eq!(valid.len(), MAX_ATTRIBUTES);
         check_values(&valid).unwrap();
@@ -549,23 +736,17 @@ mod tests {
     async fn retain_valid_caps_the_attributes_only_after_dropping_the_invalid_ones() {
         // `attribute_000` is defined as an amount, so its integer is
         // dropped, which leaves room for `attribute_064`.
-        let mut client = MockFydeClient::new();
-        client.expect_list_attributes().times(1).return_once(|| {
-            Ok(vec![
-                FakeAttributeDefinition::new()
-                    .with_name("attribute_000")
-                    .with_type(AttributeType::Amount)
-                    .build(),
-            ])
-        });
+        let (client, _) = client(storing(vec![
+            FakeAttributeDefinition::new()
+                .with_name("attribute_000")
+                .with_type(AttributeType::Amount)
+                .build(),
+        ]));
         let attributes: BTreeMap<String, Attribute> = (0..=MAX_ATTRIBUTES)
             .map(|i| (format!("attribute_{i:03}"), Attribute::Integer(1)))
             .collect();
 
-        let valid = AttributesClient::new(client)
-            .retain_valid(attributes)
-            .await
-            .unwrap();
+        let valid = client.retain_valid(attributes).await.unwrap();
 
         assert_eq!(valid.len(), MAX_ATTRIBUTES);
         assert!(!valid.contains_key("attribute_000"));
@@ -573,9 +754,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retain_valid_never_lists_definitions_without_a_valid_attribute() {
-        // No `expect_list_attributes()`: the server must never be reached.
-        let client = AttributesClient::new(MockFydeClient::new());
+    async fn retain_valid_never_reads_definitions_without_a_valid_attribute() {
+        // No `expect_list_custom()`: storage must never be read.
+        let (client, _) = client(MockStorage::new());
 
         assert!(
             client
@@ -590,13 +771,14 @@ mod tests {
 
     #[tokio::test]
     async fn retain_valid_fails_with_context_when_definitions_cant_be_listed() {
-        let mut client = MockFydeClient::new();
-        client
-            .expect_list_attributes()
+        let mut storage = MockStorage::new();
+        storage
+            .expect_list_custom()
             .times(1)
-            .return_once(|| Err(ErrorKind::InvalidAttribute("unreachable".into()).into()));
+            .return_once(|| Err(ErrorKind::InvalidAttribute("unreadable".into()).into()));
 
-        let err = AttributesClient::new(client)
+        let err = client(storage)
+            .0
             .retain_valid(BTreeMap::from([("gross_pay".to_string(), amount())]))
             .await
             .unwrap_err();
@@ -605,59 +787,173 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_returns_the_servers_definitions() {
-        let definitions = vec![net_pay_definition(), FakeAttributeDefinition::new().build()];
-        let returned = definitions.clone();
-        let mut client = MockFydeClient::new();
-        client
-            .expect_list_attributes()
-            .times(1)
-            .return_once(move || Ok(returned));
+    async fn set_publishes_a_new_definition_about_its_name() {
+        let (client, changelog) = client(storing(Vec::new()));
 
-        let listed = AttributesClient::new(client).list().await.unwrap();
+        let set = client.set(warranty_end_request()).await.unwrap();
 
-        assert_eq!(listed, definitions);
+        assert_eq!(set, warranty_end());
+        assert_eq!(
+            sent(&changelog),
+            vec![(
+                subject_id("warranty_end"),
+                Change::AttributeDefined {
+                    name: "warranty_end".to_string(),
+                    r#type: AttributeType::Date,
+                    description: "When the warranty ends".to_string(),
+                }
+            )]
+        );
     }
 
     #[tokio::test]
-    async fn set_sends_a_valid_definition_to_the_server() {
-        let request = SetAttributeRequest {
-            name: "warranty_end".to_string(),
-            r#type: AttributeType::Date,
-            description: "When the warranty ends".to_string(),
-        };
-        let definition = FakeAttributeDefinition::new()
-            .with_name("warranty_end")
-            .with_type(AttributeType::Date)
-            .build();
-        let returned = definition.clone();
-        let mut client = MockFydeClient::new();
-        client
-            .expect_set_attribute()
-            .withf({
-                let request = request.clone();
-                move |sent| *sent == request
+    async fn set_redefines_an_own_attribute_even_at_the_limit() {
+        let mut custom: Vec<_> = (0..MAX_CUSTOM_ATTRIBUTES - 1)
+            .map(|i| {
+                FakeAttributeDefinition::new()
+                    .with_name(&format!("own_{i:03}"))
+                    .build()
             })
-            .times(1)
-            .return_once(move |_| Ok(returned));
+            .collect();
+        custom.push(
+            FakeAttributeDefinition::new()
+                .with_name("warranty_end")
+                .with_type(AttributeType::String)
+                .build(),
+        );
+        let (client, changelog) = client(storing(custom));
 
-        let set = AttributesClient::new(client).set(request).await.unwrap();
+        client.set(warranty_end_request()).await.unwrap();
 
-        assert_eq!(set, definition);
+        assert_eq!(sent(&changelog).len(), 1);
     }
 
     #[tokio::test]
-    async fn set_rejects_an_invalid_name_without_reaching_the_server() {
-        // No `expect_set_attribute()`: the server must never be reached.
-        let err = AttributesClient::new(MockFydeClient::new())
-            .set(SetAttributeRequest {
-                name: "Warranty End".to_string(),
-                r#type: AttributeType::Date,
-                description: String::new(),
-            })
-            .await
-            .unwrap_err();
+    async fn set_publishes_nothing_when_the_definition_wouldnt_change() {
+        let (client, changelog) = client(storing(vec![warranty_end()]));
 
-        assert_eq!(err.code(), crate::ErrorCode::InvalidAttribute);
+        let set = client.set(warranty_end_request()).await.unwrap();
+
+        assert_eq!(set, warranty_end());
+        assert!(sent(&changelog).is_empty());
+    }
+
+    #[tokio::test]
+    async fn set_refuses_a_new_attribute_past_the_limit() {
+        let custom = (0..MAX_CUSTOM_ATTRIBUTES)
+            .map(|i| {
+                FakeAttributeDefinition::new()
+                    .with_name(&format!("own_{i:03}"))
+                    .build()
+            })
+            .collect();
+        let (client, changelog) = client(storing(custom));
+
+        assert_code(
+            client.set(warranty_end_request()).await,
+            crate::ErrorCode::TooManyCustomAttributes,
+        );
+        assert!(sent(&changelog).is_empty());
+    }
+
+    #[tokio::test]
+    async fn set_refuses_a_default_attributes_name() {
+        // No `expect_list_custom()`: refused before reading storage.
+        let (client, changelog) = client(MockStorage::new());
+
+        assert_code(
+            client
+                .set(SetAttributeRequest {
+                    name: "net_pay".to_string(),
+                    r#type: AttributeType::Amount,
+                    description: String::new(),
+                })
+                .await,
+            crate::ErrorCode::DefaultAttribute,
+        );
+        assert!(sent(&changelog).is_empty());
+    }
+
+    #[tokio::test]
+    async fn set_refuses_an_invalid_name_or_description_without_publishing() {
+        let (client, changelog) = client(MockStorage::new());
+
+        assert_code(
+            client
+                .set(SetAttributeRequest {
+                    name: "Warranty End".to_string(),
+                    ..warranty_end_request()
+                })
+                .await,
+            crate::ErrorCode::InvalidAttribute,
+        );
+        assert_code(
+            client
+                .set(SetAttributeRequest {
+                    description: "a".repeat(MAX_DESCRIPTION_LEN + 1),
+                    ..warranty_end_request()
+                })
+                .await,
+            crate::ErrorCode::InvalidAttribute,
+        );
+        assert!(sent(&changelog).is_empty());
+    }
+
+    #[tokio::test]
+    async fn remove_publishes_the_removal_of_an_own_attribute() {
+        let (client, changelog) = client(storing(vec![warranty_end()]));
+
+        client.remove("warranty_end").await.unwrap();
+
+        assert_eq!(
+            sent(&changelog),
+            vec![(
+                subject_id("warranty_end"),
+                Change::AttributeRemoved {
+                    name: "warranty_end".to_string(),
+                }
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_refuses_a_default_attribute() {
+        // No `expect_list_custom()`: refused before reading storage.
+        let (client, changelog) = client(MockStorage::new());
+
+        assert_code(
+            client.remove("net_pay").await,
+            crate::ErrorCode::DefaultAttribute,
+        );
+        assert!(sent(&changelog).is_empty());
+    }
+
+    #[tokio::test]
+    async fn remove_refuses_an_attribute_the_user_never_defined() {
+        let (client, changelog) = client(storing(Vec::new()));
+
+        assert_code(
+            client.remove("warranty_end").await,
+            crate::ErrorCode::AttributeNotFound,
+        );
+        assert!(sent(&changelog).is_empty());
+    }
+
+    #[test]
+    fn subject_id_is_the_same_for_a_name_and_differs_between_names() {
+        assert_eq!(subject_id("warranty_end"), subject_id("warranty_end"));
+        assert_ne!(subject_id("warranty_end"), subject_id("mileage"));
+    }
+
+    #[test]
+    fn the_limits_wording_says_the_limit() {
+        for language in ["en", "fr"] {
+            let message = crate::ErrorCode::TooManyCustomAttributes.user_message(language);
+
+            assert!(
+                message.contains(&MAX_CUSTOM_ATTRIBUTES.to_string()),
+                "{message}"
+            );
+        }
     }
 }

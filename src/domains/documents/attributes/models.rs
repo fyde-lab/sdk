@@ -1,10 +1,8 @@
 use std::fmt;
 use std::str::FromStr;
 
-use serde::{Deserialize, Serialize};
-use uuid::Uuid;
-
 use crate::{Error, ErrorKind};
+use serde::{Deserialize, Serialize};
 
 /// One typed value of a document's [`crate::Metadata::attributes`]. Serialized
 /// adjacently tagged, so `Float(32.3)` round-trips as
@@ -135,8 +133,12 @@ impl Attribute {
 }
 
 /// The type of an [`Attribute`], without its value — what an
-/// [`AttributeDefinition`] expects its values to be.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// [`AttributeDefinition`] expects its values to be. Serialized under its
+/// [`Self::as_str`] name in the changelog's `AttributeDefined` events: a
+/// wire format, like [`Attribute`]'s variants (a client that doesn't know a
+/// type can't decode the event defining an attribute of it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum AttributeType {
     String,
     Integer,
@@ -188,14 +190,13 @@ impl FromStr for AttributeType {
 }
 
 /// The definition of an attribute documents can carry: the name its values
-/// are stored under, the type they must have, and what it means. Default
-/// definitions are shared by every user; the others belong to the user who
-/// defined them (see [`super::Service::set`]). Kept on the fyde server, in
-/// clear — unlike attribute values, which only ever travel inside a
-/// document's encrypted metadata.
+/// are stored under (which identifies it), the type they must have, and
+/// what it means. Default definitions are shared by every user, compiled
+/// into the SDK (see [`super::default_attributes`]); the others are the
+/// user's own (see [`super::Service::set`]), synced between their devices
+/// through the changelog's encrypted events: the server never sees them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AttributeDefinition {
-    pub(super) id: Uuid,
     pub(super) name: String,
     pub(super) r#type: AttributeType,
     pub(super) description: String,
@@ -203,8 +204,15 @@ pub struct AttributeDefinition {
 }
 
 impl AttributeDefinition {
-    pub fn id(&self) -> Uuid {
-        self.id
+    /// A definition of the user's own, as an `AttributeDefined` event
+    /// carries it.
+    pub(crate) fn custom(name: String, r#type: AttributeType, description: String) -> Self {
+        Self {
+            name,
+            r#type,
+            description,
+            is_default: false,
+        }
     }
 
     pub fn name(&self) -> &str {
@@ -226,7 +234,8 @@ impl AttributeDefinition {
     }
 }
 
-/// Parameters for [`super::Service::set`].
+/// Parameters for [`super::Service::set`]: the whole definition, which
+/// replaces the one the user already has under `name`, if any.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SetAttributeRequest {
     pub name: String,
@@ -247,18 +256,12 @@ impl FakeAttributeDefinition {
     pub(crate) fn new() -> Self {
         Self {
             definition: AttributeDefinition {
-                id: Uuid::new_v4(),
                 name: format!("attribute_{}", crate::tools::testing::random_hex(8)),
                 r#type: AttributeType::String,
                 description: crate::tools::testing::random_word().to_string(),
                 is_default: false,
             },
         }
-    }
-
-    pub(crate) fn with_id(mut self, id: Uuid) -> Self {
-        self.definition.id = id;
-        self
     }
 
     pub(crate) fn with_name(mut self, name: &str) -> Self {
@@ -293,6 +296,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn attribute_types_serialize_under_their_name() {
+        for name in [
+            "string", "integer", "float", "boolean", "date", "amount", "select",
+        ] {
+            let r#type = AttributeType::from_str(name).unwrap();
+
+            assert_eq!(serde_json::to_value(r#type).unwrap(), name);
+            assert_eq!(
+                rmp_serde::from_slice::<AttributeType>(&rmp_serde::to_vec(&r#type).unwrap())
+                    .unwrap(),
+                r#type
+            );
+        }
+    }
+
+    #[test]
     fn attribute_types_round_trip_through_their_name() {
         for name in [
             "string", "integer", "float", "boolean", "date", "amount", "select",
@@ -307,10 +326,7 @@ mod tests {
 
     #[test]
     fn with_methods_override_defaults() {
-        let id = Uuid::new_v4();
-
         let definition = FakeAttributeDefinition::new()
-            .with_id(id)
             .with_name("net_pay")
             .with_type(AttributeType::Amount)
             .with_description("The pay")
@@ -320,7 +336,6 @@ mod tests {
         assert_eq!(
             definition,
             AttributeDefinition {
-                id,
                 name: "net_pay".to_string(),
                 r#type: AttributeType::Amount,
                 description: "The pay".to_string(),

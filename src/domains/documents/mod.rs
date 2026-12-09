@@ -85,7 +85,7 @@ pub use crate::domains::changelog::FakeChangelogEvent;
 pub use crate::domains::changelog::{ChangelogEvent, EventType, SyncProgress};
 pub use attributes::{
     Attribute, AttributeDefinition, AttributeType, Service as AttributesService,
-    SetAttributeRequest,
+    SetAttributeRequest, default_attributes,
 };
 #[cfg(test)]
 pub(crate) use embedder::MockEmbedder;
