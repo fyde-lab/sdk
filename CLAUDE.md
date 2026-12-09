@@ -165,7 +165,8 @@ methods, used behind `Arc<dyn Service>`), `models.rs`, `service.rs` and adapters
   name) are `AttributeDefined`/`AttributeRemoved` events, keyed by name, applied to the local
   `custom_attributes` table), `transcript/` (PDF text
   layer via `hayro`, OCR via `oar-ocr` for scanned pages; OCR never fails an upload),
-  `classification/` (zero-shot type + content-based folder guess), `extraction/` (attribute
+  `language.rs` (the transcript's language as ISO 639-1, via `whatlang`, set once at upload in
+  `Metadata::language`), `classification/` (zero-shot type + content-based folder guess), `extraction/` (attribute
   values by `DocumentType`, found by GLiNER; never fails an upload), `embedder.rs`, `gliner.rs`
   (the model is held via `ModelHold`, then unloaded after `attribute_model_idle_timeout`),
   `thumbnail.rs` (drawn only by the background job; `thumbnail(id)` never draws). Transcription, embedding, classification and extraction run at upload, never

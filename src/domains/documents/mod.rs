@@ -4,7 +4,7 @@
 //! **Writes.** `upload` needs a master key and rejects content over
 //! `changelog::MAX_EVENT_BYTES` (`DocumentTooLarge`) or with a known checksum
 //! (`DuplicateDocument`), both before parsing. It then transcribes
-//! (`transcript`), embeds, classifies (`classification`), extracts attributes
+//! (`transcript`), detects the transcript's language (`language`), embeds, classifies (`classification`), extracts attributes
 //! (`extraction`) and publishes an encrypted `DocumentUploaded`. None of these
 //! steps but the transcript's parsing fails the upload, and none ever runs on
 //! consumption. The document reaches the local cache only when the sync job
@@ -73,11 +73,6 @@ mod embedder;
 mod embedding_cache;
 mod extraction;
 mod gliner;
-// Wired into `upload` by the change storing the language in `Metadata`.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "not called by the upload pipeline yet")
-)]
 mod language;
 mod models;
 mod service;
