@@ -21,6 +21,7 @@ use super::chunk;
 use super::classification::{Classification, FiledDocument, Service as ClassificationService};
 use super::embedder::Embedder;
 use super::extraction::Service as ExtractionService;
+use super::language;
 use super::storage::{FacetField, Storage, StoredThumbnail, UNFILED};
 use super::thumbnail;
 use super::transcript::{self, Ocr, PAGE_SEPARATOR};
@@ -1779,6 +1780,7 @@ fn new_metadata(
         created_at,
         size: content.len() as u64,
         checksum,
+        language: language::detect(&transcript).map(str::to_string),
         transcript,
         r#type: None,
         folder_id: None,
@@ -3120,6 +3122,7 @@ mod tests {
                 r#type: None,
                 folder_id: None,
                 attributes: BTreeMap::new(),
+                language: None,
             },
         };
 
@@ -6927,6 +6930,80 @@ mod tests {
 
         let metadata = published_metadata(&changelog);
         assert_eq!((metadata.r#type, metadata.attributes), (None, net_pay()));
+    }
+
+    /// A client that uploads without an embedding model (so without
+    /// classifying), its extraction finding nothing.
+    fn client_publishing_to(changelog: Arc<RecordingChangelog>) -> DocumentsClient<MockStorage> {
+        let mut extractor = MockExtractionService::new();
+        extractor
+            .expect_extract()
+            .returning(|_, _| Ok(BTreeMap::new()));
+        let mut attributes = MockAttributesService::new();
+        attributes.expect_check().returning(|_| Ok(()));
+        attributes.expect_retain_valid().returning(Ok);
+        DocumentsClient::new(
+            storage_for_a_new_upload(),
+            changelog,
+            None,
+            Arc::new(attributes),
+            unused_indexer(),
+            embedder_without_model(),
+            unused_cache(),
+            unused_classifier(),
+            no_folders(),
+            no_ocr(),
+            Arc::new(extractor),
+        )
+    }
+
+    /// A one-page PDF with each of `lines` on a line of its own.
+    fn pdf_of_lines(lines: &[&str]) -> Vec<u8> {
+        let page = lines
+            .iter()
+            .zip(0..)
+            .flat_map(|(line, index)| text_at(72, 720 - 16 * index, 11, line))
+            .collect();
+        build_pdf_from(&[page], 0)
+    }
+
+    #[tokio::test]
+    async fn upload_publishes_the_language_the_document_is_written_in() {
+        let changelog = Arc::new(RecordingChangelog::default());
+        let client = client_publishing_to(changelog.clone());
+
+        client
+            .upload(UploadRequest::from_raw(
+                "a.pdf",
+                pdf_of_lines(&[
+                    "Nous vous remercions de votre commande.",
+                    "Le montant total de cette facture est a regler",
+                    "avant la fin du mois par virement bancaire.",
+                ]),
+            ))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            published_metadata(&changelog).language.as_deref(),
+            Some("fr")
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_publishes_no_language_when_there_is_too_little_text() {
+        let changelog = Arc::new(RecordingChangelog::default());
+        let client = client_publishing_to(changelog.clone());
+
+        client
+            .upload(UploadRequest::from_raw(
+                "a.pdf",
+                pdf_of_lines(&["Total 45,60 EUR"]),
+            ))
+            .await
+            .unwrap();
+
+        assert_eq!(published_metadata(&changelog).language, None);
     }
 
     #[tokio::test]

@@ -23,6 +23,10 @@ CREATE TABLE IF NOT EXISTS documents (
     -- JSON-encoded map of a document's unstructured, typed attributes (see
     -- `Metadata::attributes`), since SQLite has no native map type.
     attributes TEXT NOT NULL DEFAULT '{}',
+    -- The language the document is written in (`Metadata::language`, an
+    -- ISO 639-1 code guessed from its transcript at upload), NULL when it
+    -- couldn't be told.
+    language TEXT,
     -- When it went to the bin, in Unix seconds (from the `DocumentTrashed`
     -- event's id), or NULL outside it. A document in the bin is left out of
     -- every listing, search, facet and similarity until it's restored, or

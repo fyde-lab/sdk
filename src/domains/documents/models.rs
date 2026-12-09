@@ -195,6 +195,11 @@ pub struct Metadata {
     /// faceted or sorted on across documents belongs in a field of its
     /// own instead, the way `folder_id` is.
     pub attributes: BTreeMap<String, Attribute>,
+    /// The language the document is written in, as an ISO 639-1 code
+    /// (`"fr"`, `"en"`...), guessed from the transcript at upload. `None`
+    /// when there was too little text to tell, or for a document uploaded
+    /// before languages were detected. Never changed afterwards.
+    pub language: Option<String>,
 }
 
 /// [`Metadata`]'s serialized form: changelog events are MessagePack-encoded
@@ -213,6 +218,8 @@ struct MetadataWire {
     r#type: Option<DocumentType>,
     folder_id: Option<Uuid>,
     attributes: BTreeMap<String, Attribute>,
+    #[serde(default)]
+    language: Option<String>,
 }
 
 impl From<MetadataWire> for Metadata {
@@ -229,6 +236,7 @@ impl From<MetadataWire> for Metadata {
             r#type: wire.r#type,
             folder_id: wire.folder_id,
             attributes: wire.attributes,
+            language: wire.language,
         }
     }
 }
@@ -247,6 +255,7 @@ impl From<Metadata> for MetadataWire {
             r#type: metadata.r#type,
             folder_id: metadata.folder_id,
             attributes: metadata.attributes,
+            language: metadata.language,
         }
     }
 }
@@ -294,6 +303,10 @@ impl Metadata {
 
     pub fn attributes(&self) -> &BTreeMap<String, Attribute> {
         &self.attributes
+    }
+
+    pub fn language(&self) -> Option<&str> {
+        self.language.as_deref()
     }
 }
 
@@ -591,6 +604,7 @@ impl FakeMetadata {
                     crate::tools::testing::random_word().to_string(),
                     Attribute::Integer(crate::tools::testing::random_u64(1000) as i64),
                 )]),
+                language: Some("en".to_string()),
             },
         }
     }
@@ -647,6 +661,11 @@ impl FakeMetadata {
 
     pub fn with_attributes(mut self, attributes: impl Into<BTreeMap<String, Attribute>>) -> Self {
         self.metadata.attributes = attributes.into();
+        self
+    }
+
+    pub fn with_language(mut self, language: Option<&str>) -> Self {
+        self.metadata.language = language.map(str::to_string);
         self
     }
 
@@ -1069,6 +1088,36 @@ mod tests {
         assert_eq!(
             rmp_serde::from_slice::<Metadata>(&encoded).unwrap(),
             metadata
+        );
+    }
+
+    #[test]
+    fn metadata_encoded_before_languages_were_detected_decodes_without_one() {
+        let metadata = FakeMetadata::new().with_language(Some("fr")).build();
+        // The 11 fields `MetadataWire` had before `language`.
+        let before = (
+            metadata.id,
+            &metadata.name,
+            &metadata.original_name,
+            &metadata.content_type,
+            metadata.created_at,
+            metadata.size,
+            &metadata.checksum,
+            &metadata.transcript,
+            metadata.r#type,
+            metadata.folder_id,
+            &metadata.attributes,
+        );
+
+        let decoded: Metadata =
+            rmp_serde::from_slice(&rmp_serde::to_vec(&before).unwrap()).unwrap();
+
+        assert_eq!(
+            decoded,
+            Metadata {
+                language: None,
+                ..metadata
+            }
         );
     }
 
