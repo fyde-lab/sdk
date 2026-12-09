@@ -2129,7 +2129,7 @@ dependencies = [
  "encoding_rs",
  "futures",
  "hayro",
- "hkdf 0.12.4",
+ "hkdf 0.13.0",
  "image",
  "jni 0.21.1",
  "keyring-core",
