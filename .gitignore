@@ -1,2 +1,4 @@
 /target
 .direnv/
+.mpc.json.lock
+
