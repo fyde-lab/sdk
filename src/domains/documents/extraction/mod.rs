@@ -3,8 +3,9 @@
 //! attributes to look for depends on the document's [`DocumentType`], each
 //! is found by GLiNER (see [`SpanFinder`]) from a short French label, and
 //! the span it finds is parsed into a typed [`Attribute`] (amounts in minor
-//! units, ISO dates).
+//! units of the currency they're written in, ISO dates).
 
+mod currency;
 mod service;
 
 use std::collections::BTreeMap;

@@ -167,7 +167,9 @@ methods, used behind `Arc<dyn Service>`), `models.rs`, `service.rs` and adapters
   layer via `hayro`, OCR via `oar-ocr` for scanned pages; OCR never fails an upload),
   `language.rs` (the transcript's language as ISO 639-1, via `whatlang`, set once at upload in
   `Metadata::language`), `classification/` (zero-shot type + content-based folder guess), `extraction/` (attribute
-  values by `DocumentType`, found by GLiNER; never fails an upload), `embedder.rs`, `gliner.rs`
+  values by `DocumentType`, found by GLiNER; never fails an upload; amounts in the currency
+  they're written in, by ISO 4217 code or an English or French symbol or name from
+  `currency.rs`, else the one the document writes most, else EUR), `embedder.rs`, `gliner.rs`
   (the model is held via `ModelHold`, then unloaded after `attribute_model_idle_timeout`),
   `thumbnail.rs` (drawn only by the background job; `thumbnail(id)` never draws). Transcription, embedding, classification and extraction run at upload, never
   on consumption. The transcript and attributes travel in the event; embeddings never do.
