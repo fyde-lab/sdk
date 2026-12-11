@@ -1,9 +1,13 @@
 //! A sub-domain of `documents` reading attribute values out of a document's
-//! text, on device (ported from `doc-ai-poc`'s `attributes.rs`): which
-//! attributes to look for depends on the document's [`DocumentType`], each
-//! is found by GLiNER (see [`SpanFinder`]) from a short French label, and
-//! the span it finds is parsed into a typed [`Attribute`] (amounts in minor
-//! units of the currency they're written in, ISO dates).
+//! text, on device (as tuned in the `attributes` repository's
+//! `pocs/gliner2`): which attributes to look for depends on the document's
+//! [`DocumentType`], each is found by GLiNER (see [`SpanFinder`]) from a
+//! short English label, whatever the document's language, and the span it
+//! finds is parsed into a typed [`Attribute`] (amounts in minor units of the
+//! currency they're written in, ISO dates). How sure GLiNER must be of a
+//! span, and how labels are described to it, depend on the document's
+//! language: tuned for French documents, and for English ones, the
+//! fallback for every other language.
 
 mod currency;
 mod service;
@@ -25,7 +29,8 @@ use crate::Result;
 #[async_trait]
 pub(crate) trait Service: Send + Sync {
     /// The attributes found in `transcript`, a document of type `r#type`
-    /// (`None` when it couldn't be classified). For a type with no
+    /// (`None` when it couldn't be classified) written in `language` (ISO
+    /// 639-1, `None` when unknown, see `documents::language`). For a type with no
     /// attributes of its own (a letter, say), or none, only what any
     /// document carries, an issuer, a date and an amount, is looked for.
     /// At most one value per attribute, its best match; nothing is returned
@@ -39,6 +44,7 @@ pub(crate) trait Service: Send + Sync {
         &self,
         transcript: &str,
         r#type: Option<DocumentType>,
+        language: Option<String>,
     ) -> Result<BTreeMap<String, Attribute>>;
 }
 

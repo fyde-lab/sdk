@@ -1,15 +1,20 @@
-//! Zero-shot entity spans from GLiNER-X small (`tools::models`), run on
-//! device through ONNX Runtime. Ported from `doc-ai-poc`'s `gliner.rs`. Only
+//! Zero-shot entity spans from GLiNER2.5 multi (`tools::models`), run on
+//! device through ONNX Runtime. Ported from the `attributes` repository's
+//! `pocs/gliner2`, which follows fastino-ai/GLiNER2's `processor.py`. Only
 //! finds the spans of a text matching labels given in plain words ("net
-//! pay", "invoice number"): which labels to look for, and what to make of the
-//! spans, is up to the caller.
+//! pay", "invoice number"), each optionally described: which labels to look
+//! for, and what to make of the spans, is up to the caller.
 //!
-//! The model reads `<<ENT>> label… <<ENT>> label… <<SEP>> word word … </s>`
-//! and scores every span of up to [`MAX_WIDTH`] words against every label.
+//! The encoder reads `( [P] entities [DESCRIPTION] label: description… (
+//! [E] label … ) ) [SEP_TEXT] word word …`, every piece tokenized on its
+//! own and the words lowercased. The span head then scores spans of the
+//! words (each word being its first token's hidden state) against each
+//! label (its `[E]` token's).
 
+use std::borrow::Cow;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::path::PathBuf;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -17,26 +22,48 @@ use async_trait::async_trait;
 use mockall::automock;
 use ort::session::{Session, SessionInputValue};
 use ort::value::Tensor;
+use regex::Regex;
 use tokenizers::Tokenizer;
 
-use crate::tools::models::{GLINER_X_SMALL, GLINER_X_SMALL_TOKENIZER, ModelStore};
+use crate::tools::models::{
+    GLINER2_5_MULTI_BOUNDARY, GLINER2_5_MULTI_ENCODER, GLINER2_5_MULTI_TOKENIZER, ModelStore,
+};
 use crate::tools::onnx;
 use crate::{ErrorContext as _, ErrorKind, Result};
 
-/// `<<ENT>>` and `<<SEP>>`, from the model's `added_tokens.json`: reused mT5
-/// sentinel ids, so its `tokenizer.json` doesn't know them by name.
-const ENT: i64 = 250100;
-const SEP: i64 = 250101;
-/// `gliner_config.json`'s `max_width`: the longest span, in words.
-const MAX_WIDTH: usize = 12;
-/// Words per model call. Windows overlap by [`OVERLAP`] words, so a span on a
-/// boundary is still seen whole by one of them.
-const WINDOW: usize = 320;
-const OVERLAP: usize = MAX_WIDTH;
+/// Words per model call: GLiNER2's `split_text_into_chunks` defaults.
+/// Windows overlap by [`OVERLAP`] words, so a span on a boundary is still
+/// seen whole by one of them.
+const WINDOW: usize = 384;
+const OVERLAP: usize = 64;
 /// At most this many threads run the model, so it never takes over a
 /// device's every core.
 const MAX_THREADS: usize = 4;
-const OUTPUT: &str = "logits";
+/// GLiNER2's special tokens, by their name in its tokenizer.
+const PROMPT_TOKEN: &str = "[P]";
+const ENTITY_TOKEN: &str = "[E]";
+const SEP_TEXT_TOKEN: &str = "[SEP_TEXT]";
+/// The task the labels are entity types of, in the prompt.
+const TASK: &str = "entities";
+/// The span head's inputs and outputs.
+const TOKEN_STATES: &str = "token_states";
+const TEXT_MASK: &str = "text_mask";
+const QUERY_STATES: &str = "query_states";
+const QUERY_MASK: &str = "query_mask";
+const PAIR_LOGITS: &str = "pair_logits";
+const CANDIDATE_INDICES: &str = "candidate_indices";
+const CANDIDATE_VALID: &str = "candidate_valid";
+
+/// What to look for: an entity type in plain words.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Label {
+    /// The entity type ("net pay"): a short one works better than a
+    /// sentence.
+    pub(crate) name: String,
+    /// What it means, when its name alone is ambiguous ("the seller, not
+    /// the customer").
+    pub(crate) description: Option<String>,
+}
 
 /// A span of text matching one of the labels looked for.
 #[derive(Debug, Clone, PartialEq)]
@@ -71,7 +98,7 @@ pub(crate) trait SpanFinder: Send + Sync {
     async fn spans(
         &self,
         text: String,
-        labels: Vec<String>,
+        labels: Vec<Label>,
         threshold: f32,
         max_words: usize,
     ) -> Result<Vec<Span>>;
@@ -103,9 +130,9 @@ impl std::fmt::Debug for ModelHold {
     }
 }
 
-/// The [`SpanFinder`] running GLiNER-X small. Its session is loaded on the
-/// first call that needs it, and unloaded once nothing has used nor held it
-/// for its idle timeout: a call holds it while it runs.
+/// The [`SpanFinder`] running GLiNER2.5 multi. Its sessions are loaded on
+/// the first call that needs them, and unloaded once nothing has used nor
+/// held them for its idle timeout: a call holds them while it runs.
 pub(crate) struct OnnxGliner {
     models: Arc<ModelStore>,
     threads: usize,
@@ -163,18 +190,25 @@ impl OnnxGliner {
             return Ok(loaded);
         }
 
-        let model = self
-            .models
-            .ensure(&GLINER_X_SMALL)
-            .await
-            .context("failed to fetch the GLiNER model")?;
-        let tokenizer = self
-            .models
-            .ensure(&GLINER_X_SMALL_TOKENIZER)
-            .await
-            .context("failed to fetch the GLiNER model's tokenizer")?;
+        let files = ModelFiles {
+            encoder: self
+                .models
+                .ensure(&GLINER2_5_MULTI_ENCODER)
+                .await
+                .context("failed to fetch the GLiNER encoder")?,
+            boundary: self
+                .models
+                .ensure(&GLINER2_5_MULTI_BOUNDARY)
+                .await
+                .context("failed to fetch the GLiNER span head")?,
+            tokenizer: self
+                .models
+                .ensure(&GLINER2_5_MULTI_TOKENIZER)
+                .await
+                .context("failed to fetch the GLiNER model's tokenizer")?,
+        };
         let loaded = self
-            .open(model, tokenizer)
+            .open(files)
             .await
             .context("failed to open the GLiNER model")?;
         self.slot().loaded = Some(loaded.clone());
@@ -182,10 +216,10 @@ impl OnnxGliner {
         Ok(loaded)
     }
 
-    async fn open(&self, model: PathBuf, tokenizer: PathBuf) -> Result<Arc<Loaded>> {
+    async fn open(&self, files: ModelFiles) -> Result<Arc<Loaded>> {
         let threads = self.threads;
 
-        tokio::task::spawn_blocking(move || Loaded::open(&model, &tokenizer, threads))
+        tokio::task::spawn_blocking(move || Loaded::open(&files, threads))
             .await
             .context("the GLiNER model loading task failed")?
             .map(Arc::new)
@@ -253,7 +287,7 @@ impl SpanFinder for OnnxGliner {
     async fn spans(
         &self,
         text: String,
-        labels: Vec<String>,
+        labels: Vec<Label>,
         threshold: f32,
         max_words: usize,
     ) -> Result<Vec<Span>> {
@@ -274,140 +308,257 @@ impl SpanFinder for OnnxGliner {
     }
 }
 
+/// The model's files, fetched.
+struct ModelFiles {
+    encoder: PathBuf,
+    boundary: PathBuf,
+    tokenizer: PathBuf,
+}
+
+/// GLiNER2's special token ids, from its tokenizer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Special {
+    /// `[P]`, before the task.
+    prompt: u32,
+    /// `[E]`, before each label.
+    entity: u32,
+    /// `[SEP_TEXT]`, between the prompt and the words.
+    sep_text: u32,
+}
+
 struct Loaded {
     /// `Session::run` takes `&mut self`.
-    session: Mutex<Session>,
+    encoder: Mutex<Session>,
+    boundary: Mutex<Session>,
     tokenizer: Tokenizer,
-    eos: i64,
-    inputs: Vec<String>,
+    special: Special,
+    /// The inputs the encoder declares, and its (first) output's name.
+    encoder_inputs: Vec<String>,
+    encoder_output: String,
 }
 
 impl Loaded {
-    fn open(model: &Path, tokenizer: &Path, threads: usize) -> Result<Self> {
-        let session = onnx::session(model, threads).context("failed to load the GLiNER model")?;
-        let tokenizer =
-            onnx::tokenizer(tokenizer).context("failed to load the GLiNER model's tokenizer")?;
-        let eos = tokenizer.token_to_id("</s>").ok_or_else(|| {
-            ErrorKind::InvalidModel("the GLiNER tokenizer has no </s> token".to_string())
-        })?;
-        let inputs = session
+    fn open(files: &ModelFiles, threads: usize) -> Result<Self> {
+        let encoder =
+            onnx::session(&files.encoder, threads).context("failed to load the GLiNER encoder")?;
+        let boundary = onnx::session(&files.boundary, threads)
+            .context("failed to load the GLiNER span head")?;
+        let tokenizer = onnx::tokenizer(&files.tokenizer)
+            .context("failed to load the GLiNER model's tokenizer")?;
+        let token = |name: &str| -> Result<u32> {
+            tokenizer.token_to_id(name).ok_or_else(|| {
+                ErrorKind::InvalidModel(format!("the GLiNER tokenizer has no {name} token")).into()
+            })
+        };
+        let special = Special {
+            prompt: token(PROMPT_TOKEN)?,
+            entity: token(ENTITY_TOKEN)?,
+            sep_text: token(SEP_TEXT_TOKEN)?,
+        };
+        let encoder_inputs = encoder
             .inputs()
             .iter()
             .map(|input| input.name().to_string())
             .collect();
+        let encoder_output = encoder
+            .outputs()
+            .first()
+            .map(|output| output.name().to_string())
+            .ok_or_else(|| {
+                ErrorKind::InvalidModel("the GLiNER encoder has no output".to_string())
+            })?;
 
         Ok(Self {
-            session: Mutex::new(session),
+            encoder: Mutex::new(encoder),
+            boundary: Mutex::new(boundary),
             tokenizer,
-            eos: i64::from(eos),
-            inputs,
+            special,
+            encoder_inputs,
+            encoder_output,
         })
+    }
+
+    /// `piece`'s token ids, without special tokens around them.
+    fn tokenize(&self, piece: &str) -> Result<Vec<u32>> {
+        let encoding = self
+            .tokenizer
+            .encode(piece, false)
+            .map_err(ErrorKind::Tokenizer)
+            .context("the GLiNER tokenizer failed")?;
+        Ok(encoding.get_ids().to_vec())
     }
 
     fn spans(
         &self,
         text: &str,
-        labels: &[String],
+        labels: &[Label],
         threshold: f32,
         max_words: usize,
     ) -> Result<Vec<Span>> {
-        let mut label_ids = Vec::with_capacity(labels.len());
-        for label in labels {
-            let encoding = self
-                .tokenizer
-                .encode(label.as_str(), false)
-                .map_err(ErrorKind::Tokenizer)
-                .with_context(|| format!("failed to tokenize the label {label:?}"))?;
-            label_ids.push(encoding.get_ids().to_vec());
-        }
-        let prompt = prompt(&label_ids);
+        let prompt = prompt(labels, self.special, |piece| self.tokenize(piece))
+            .context("failed to build the GLiNER prompt")?;
 
         find_spans(text, labels.len(), threshold, max_words, |words| {
             self.run(&prompt, words)
         })
     }
 
-    /// Runs the model on one window's `words`, returning the logits' shape
-    /// and values.
-    fn run(&self, prompt: &[i64], words: &[&str]) -> Result<(Vec<i64>, Vec<f32>)> {
-        let encoding = self
-            .tokenizer
-            .encode(words.to_vec(), false)
-            .map_err(ErrorKind::Tokenizer)
-            .context("failed to tokenize the text")?;
-        let inputs = build_inputs(
-            prompt,
-            encoding.get_ids(),
-            encoding.get_word_ids(),
-            self.eos,
-            words.len(),
-        );
-
-        let n_tokens = inputs.input_ids.len();
-        let n_spans = inputs.span_mask.len();
-        let int = |name: &'static str, shape: Vec<usize>, values: Vec<i64>| {
-            Tensor::from_array((shape, values))
+    /// Runs the encoder then the span head on one window's (lowercased)
+    /// `words`.
+    fn run(&self, prompt: &Prompt, words: &[&str]) -> Result<Candidates> {
+        let mut pieces = Vec::with_capacity(words.len());
+        for word in words {
+            pieces.push(self.tokenize(word).context("failed to tokenize the text")?);
+        }
+        let (input_ids, firsts) = encoder_ids(&prompt.ids, &pieces);
+        let n_tokens = input_ids.len();
+        let int = |name: &'static str, values: Vec<i64>| {
+            Tensor::from_array((vec![1, n_tokens], values))
                 .map(SessionInputValue::from)
-                .with_context(|| format!("failed to build the GLiNER model's {name} input"))
+                .with_context(|| format!("failed to build the GLiNER encoder's {name} input"))
                 .map(|value| (name, value))
         };
         let built = vec![
-            int("input_ids", vec![1, n_tokens], inputs.input_ids)?,
-            int("attention_mask", vec![1, n_tokens], vec![1; n_tokens])?,
-            int("words_mask", vec![1, n_tokens], inputs.words_mask)?,
-            int("text_lengths", vec![1, 1], vec![words.len() as i64])?,
-            int("span_idx", vec![1, n_spans, 2], inputs.span_idx)?,
-            (
-                "span_mask",
-                Tensor::from_array(([1, n_spans], inputs.span_mask))
-                    .map(SessionInputValue::from)
-                    .context("failed to build the GLiNER model's span_mask input")?,
-            ),
+            int("input_ids", input_ids)?,
+            int("attention_mask", vec![1; n_tokens])?,
+            int("token_type_ids", vec![0; n_tokens])?,
         ];
-        let inputs = select_inputs(&self.inputs, built)
-            .context("failed to match the GLiNER model's inputs")?;
+        let inputs = select_inputs(&self.encoder_inputs, built)
+            .context("failed to match the GLiNER encoder's inputs")?;
 
-        let mut session = self.session.lock().unwrap_or_else(PoisonError::into_inner);
-        let session: &mut Session = &mut session;
-        let outputs = onnx::exclusively(move || session.run(inputs))
-            .context("failed to run the GLiNER model")?;
-        let output = outputs.get(OUTPUT).ok_or_else(|| {
-            ErrorKind::InvalidModel(format!("the GLiNER model has no {OUTPUT} output"))
-        })?;
-        let (shape, logits) = output
-            .try_extract_tensor::<f32>()
-            .context("failed to read the GLiNER model's logits")?;
-
-        Ok((shape.to_vec(), logits.to_vec()))
+        let mut encoder = self.encoder.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut boundary = self.boundary.lock().unwrap_or_else(PoisonError::into_inner);
+        let (encoder, boundary): (&mut Session, &mut Session) = (&mut *encoder, &mut *boundary);
+        let output = self.encoder_output.as_str();
+        let queries = &prompt.queries;
+        onnx::exclusively(move || {
+            let (token_states, query_states, width) = {
+                let outputs = encoder
+                    .run(inputs)
+                    .context("failed to run the GLiNER encoder")?;
+                let hidden = outputs.get(output).ok_or_else(|| {
+                    ErrorKind::InvalidModel(format!("the GLiNER encoder has no {output} output"))
+                })?;
+                let (shape, hidden) = hidden
+                    .try_extract_tensor::<f32>()
+                    .context("failed to read the GLiNER encoder's hidden states")?;
+                let width = hidden_width(shape, n_tokens, hidden.len())?;
+                (
+                    gather(hidden, width, &firsts),
+                    gather(hidden, width, queries),
+                    width,
+                )
+            };
+            run_boundary(boundary, token_states, query_states, width, words.len())
+        })
     }
 }
 
-/// GLiNER's word splitter (`\w+(?:[-_]\w+)*|\S`), as byte ranges: runs of
-/// letters, digits and underscores, joined across single hyphens between
-/// two of them; any other non-whitespace character is a word of its own.
-fn split_words(text: &str) -> Vec<Range<usize>> {
-    let is_word = |c: char| c.is_alphanumeric() || c == '_';
-    let mut words = Vec::new();
-    let mut chars = text.char_indices().peekable();
-    while let Some((start, c)) = chars.next() {
-        if c.is_whitespace() {
-            continue;
+/// Runs the span head on a window's `n_words` word and labels' hidden
+/// states, each `width` wide.
+fn run_boundary(
+    boundary: &mut Session,
+    token_states: Vec<f32>,
+    query_states: Vec<f32>,
+    width: usize,
+    n_words: usize,
+) -> Result<Candidates> {
+    let n_labels = query_states.len() / width;
+    let input = |name: &'static str, value: ort::Result<SessionInputValue<'static>>| {
+        value
+            .with_context(|| format!("failed to build the GLiNER span head's {name} input"))
+            .map(|value| (name, value))
+    };
+    let inputs = vec![
+        input(
+            TOKEN_STATES,
+            Tensor::from_array(([1, n_words, width], token_states)).map(Into::into),
+        )?,
+        input(
+            TEXT_MASK,
+            Tensor::from_array(([1, n_words], vec![true; n_words])).map(Into::into),
+        )?,
+        input(
+            QUERY_STATES,
+            Tensor::from_array(([1, n_labels, width], query_states)).map(Into::into),
+        )?,
+        input(
+            QUERY_MASK,
+            Tensor::from_array(([1, n_labels], vec![true; n_labels])).map(Into::into),
+        )?,
+    ];
+    let outputs = boundary
+        .run(inputs)
+        .context("failed to run the GLiNER span head")?;
+    let output = |name: &str| {
+        outputs.get(name).ok_or_else(|| {
+            crate::Error::from(ErrorKind::InvalidModel(format!(
+                "the GLiNER span head has no {name} output"
+            )))
+        })
+    };
+
+    let (shape, logits) = output(PAIR_LOGITS)?
+        .try_extract_tensor::<f32>()
+        .context("failed to read the GLiNER span head's logits")?;
+    let indices = output(CANDIDATE_INDICES)?;
+    let indices = match indices.try_extract_tensor::<i64>() {
+        Ok((_, indices)) => indices.to_vec(),
+        Err(_) => indices
+            .try_extract_tensor::<i32>()
+            .context("failed to read the GLiNER span head's candidates")?
+            .1
+            .iter()
+            .map(|&index| i64::from(index))
+            .collect(),
+    };
+    let (_, valid) = output(CANDIDATE_VALID)?
+        .try_extract_tensor::<bool>()
+        .context("failed to read which of the GLiNER span head's candidates are valid")?;
+
+    Ok(Candidates {
+        shape: shape.to_vec(),
+        logits: logits.to_vec(),
+        indices,
+        valid: valid.to_vec(),
+    })
+}
+
+/// The width of the encoder's `[1, n_tokens, width]` hidden states, given
+/// their `shape` and number of `values`.
+fn hidden_width(shape: &[i64], n_tokens: usize, values: usize) -> Result<usize> {
+    match *shape {
+        [1, tokens, width]
+            if usize::try_from(tokens).ok() == Some(n_tokens)
+                && width > 0
+                && usize::try_from(width).ok().map(|width| width * n_tokens) == Some(values) =>
+        {
+            Ok(width as usize)
         }
-        let mut end = start + c.len_utf8();
-        if is_word(c) {
-            while let Some(&(i, next)) = chars.peek() {
-                let joins = is_word(next)
-                    || (next == '-' && text[i + 1..].chars().next().is_some_and(is_word));
-                if !joins {
-                    break;
-                }
-                chars.next();
-                end = i + next.len_utf8();
-            }
-        }
-        words.push(start..end);
+        _ => Err(ErrorKind::InvalidModel(format!(
+            "the GLiNER encoder returned hidden states of shape {shape:?} for {n_tokens} tokens"
+        ))
+        .into()),
     }
-    words
+}
+
+/// GLiNER2's word splitter (its `WhitespaceTokenSplitter`), as byte
+/// ranges: a URL, an email address or a `@handle` whole, else runs of
+/// letters, digits and underscores joined across single hyphens or
+/// underscores between two of them; any other non-whitespace character is a
+/// word of its own.
+fn split_words(text: &str) -> Vec<Range<usize>> {
+    #[allow(
+        clippy::expect_used,
+        reason = "a constant pattern, checked by the tests"
+    )]
+    static WORD: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)(?:https?://\S+|www\.\S+)|[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}|@[a-z0-9_]+|\w+(?:[-_]\w+)*|\S",
+        )
+        .expect("the word regex is valid")
+    });
+    WORD.find_iter(text).map(|word| word.range()).collect()
 }
 
 /// The ranges of word indices each model call reads, out of `n_words`: at
@@ -427,73 +578,76 @@ fn windows(n_words: usize) -> Vec<Range<usize>> {
     windows
 }
 
-/// The prompt preceding every window: `<<ENT>>` then each label's tokens,
-/// for each label, then `<<SEP>>`.
-fn prompt(labels: &[Vec<u32>]) -> Vec<i64> {
-    let mut prompt = Vec::new();
-    for label in labels {
-        prompt.push(ENT);
-        prompt.extend(label.iter().map(|&id| i64::from(id)));
-    }
-    prompt.push(SEP);
-    prompt
-}
-
-/// The model's inputs for one window, but the attention mask (all ones) and
-/// the text length (`n_words`).
+/// The tokens preceding every window's words.
 #[derive(Debug, PartialEq)]
-struct Inputs {
-    /// The prompt, the window's tokens, then `</s>`.
-    input_ids: Vec<i64>,
-    /// For each of `input_ids`, the 1-based number of the word it's the
-    /// first token of, else 0.
-    words_mask: Vec<i64>,
-    /// `[first word, last word]` of every span, [`MAX_WIDTH`] per word.
-    span_idx: Vec<i64>,
-    /// Whether each span ends within the window.
-    span_mask: Vec<bool>,
+struct Prompt {
+    /// `( [P] entities… ( [E] label … ) ) [SEP_TEXT]`.
+    ids: Vec<u32>,
+    /// Where each label's `[E]` is in `ids`, in the labels' order.
+    queries: Vec<usize>,
 }
 
-/// Builds a window's [`Inputs`] from its `tokens` and the word each comes
-/// from (`word_ids`, as the tokenizer returns them for pre-split words).
-fn build_inputs(
-    prompt: &[i64],
-    tokens: &[u32],
-    word_ids: &[Option<u32>],
-    eos: i64,
-    n_words: usize,
-) -> Inputs {
-    let mut input_ids = prompt.to_vec();
-    let mut words_mask = vec![0; prompt.len()];
-    let mut previous = None;
-    for (&id, &word) in tokens.iter().zip(word_ids) {
-        input_ids.push(i64::from(id));
-        words_mask.push(match word {
-            Some(word) if Some(word) != previous => {
-                previous = Some(word);
-                i64::from(word) + 1
-            }
-            _ => 0,
-        });
-    }
-    input_ids.push(eos);
-    words_mask.push(0);
-
-    let mut span_idx = Vec::with_capacity(n_words * MAX_WIDTH * 2);
-    let mut span_mask = Vec::with_capacity(n_words * MAX_WIDTH);
-    for first in 0..n_words {
-        for width in 0..MAX_WIDTH {
-            span_idx.extend([first as i64, (first + width) as i64]);
-            span_mask.push(first + width < n_words);
+/// GLiNER2's prompt for `labels`, each piece tokenized on its own by
+/// `tokenize`. Descriptions follow the task in its own piece
+/// (`entities [DESCRIPTION] label: description…`), as GLiNER2's
+/// `_transform_schema` puts them.
+fn prompt(
+    labels: &[Label],
+    special: Special,
+    mut tokenize: impl FnMut(&str) -> Result<Vec<u32>>,
+) -> Result<Prompt> {
+    let mut piece = |piece: &str| {
+        tokenize(piece).with_context(|| format!("failed to tokenize the prompt's {piece:?}"))
+    };
+    let mut task = TASK.to_string();
+    for label in labels {
+        if let Some(description) = &label.description {
+            task.push_str(&format!(" [DESCRIPTION] {}: {description}", label.name));
         }
     }
 
-    Inputs {
-        input_ids,
-        words_mask,
-        span_idx,
-        span_mask,
+    let mut ids = piece("(")?;
+    ids.push(special.prompt);
+    ids.extend(piece(&task)?);
+    ids.extend(piece("(")?);
+    let mut queries = Vec::with_capacity(labels.len());
+    for label in labels {
+        queries.push(ids.len());
+        ids.push(special.entity);
+        ids.extend(piece(&label.name)?);
     }
+    ids.extend(piece(")")?);
+    ids.extend(piece(")")?);
+    ids.push(special.sep_text);
+    Ok(Prompt { ids, queries })
+}
+
+/// The encoder's input ids for one window, the `prompt` then each word's
+/// `pieces`, and where each word's first token is among them. A word with no
+/// token points at the next word's first (or past the end).
+fn encoder_ids(prompt: &[u32], pieces: &[Vec<u32>]) -> (Vec<i64>, Vec<usize>) {
+    let mut ids: Vec<i64> = prompt.iter().map(|&id| i64::from(id)).collect();
+    let mut firsts = Vec::with_capacity(pieces.len());
+    for word in pieces {
+        firsts.push(ids.len());
+        ids.extend(word.iter().map(|&id| i64::from(id)));
+    }
+    (ids, firsts)
+}
+
+/// The rows at `positions` of `hidden`, `width` values each, concatenated.
+/// A position past the last row is the last row, as GLiNER2's placeholder
+/// for a word with no token.
+fn gather(hidden: &[f32], width: usize, positions: &[usize]) -> Vec<f32> {
+    let last = (hidden.len() / width).saturating_sub(1);
+    positions
+        .iter()
+        .flat_map(|&position| {
+            let row = position.min(last);
+            &hidden[row * width..(row + 1) * width]
+        })
+        .copied()
+        .collect()
 }
 
 /// Keeps the `built` inputs the model declares, failing if it declares one
@@ -515,63 +669,113 @@ fn select_inputs<T>(
     Ok(built)
 }
 
-/// Splits `text` into words, keeps the first `max_words`, and reads them in
-/// [`windows`] through `run` (which returns a window's logits shape and
-/// values), returning the spans scoring at least `threshold`, best first.
+/// The span head's output for one window.
+#[derive(Debug, Clone, PartialEq)]
+struct Candidates {
+    /// `pair_logits`' shape: `[1, labels, candidates]`.
+    shape: Vec<i64>,
+    /// Each candidate span's logit, for each label.
+    logits: Vec<f32>,
+    /// Each candidate's `[first word, end word)`, for each label.
+    indices: Vec<i64>,
+    /// Whether each candidate is a span of the window, for each label.
+    valid: Vec<bool>,
+}
+
+/// Splits `text` into words (after GLiNER2's `_normalize_text`, which ends
+/// a text without a sentence's final punctuation with a period), keeps the
+/// first `max_words`, and reads them, lowercased, in [`windows`] through
+/// `run`, returning the spans of `text` scoring at least `threshold`, best
+/// first.
 fn find_spans(
     text: &str,
     n_labels: usize,
     threshold: f32,
     max_words: usize,
-    mut run: impl FnMut(&[&str]) -> Result<(Vec<i64>, Vec<f32>)>,
+    mut run: impl FnMut(&[&str]) -> Result<Candidates>,
 ) -> Result<Vec<Span>> {
-    if n_labels == 0 {
+    if n_labels == 0 || text.trim().is_empty() {
         return Ok(Vec::new());
     }
-    let mut words = split_words(text);
+    let normalized: Cow<'_, str> = if text.ends_with(['.', '!', '?']) {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(format!("{text}."))
+    };
+    let mut words = split_words(&normalized);
     words.truncate(max_words);
+    let lowercased: Vec<String> = words
+        .iter()
+        .map(|word| normalized[word.clone()].to_lowercase())
+        .collect();
 
     let mut spans = Vec::new();
     for window in windows(words.len()) {
-        let words = &words[window.clone()];
-        let texts: Vec<&str> = words.iter().map(|word| &text[word.clone()]).collect();
+        let texts: Vec<&str> = lowercased[window.clone()]
+            .iter()
+            .map(String::as_str)
+            .collect();
         let found = run(&texts)
-            .and_then(|(shape, logits)| decode(&shape, &logits, words, n_labels, threshold))
+            .and_then(|candidates| decode(&candidates, &words[window.clone()], n_labels, threshold))
             .with_context(|| format!("failed to read words {}..{}", window.start, window.end))?;
-        spans.extend(found);
+        // The period `_normalize_text` added isn't in the text.
+        spans.extend(
+            found
+                .into_iter()
+                .filter(|span| span.bytes.end <= text.len()),
+        );
     }
     spans.sort_by(|a, b| b.score.total_cmp(&a.score));
     Ok(spans)
 }
 
-/// Reads one window's `[1, words, MAX_WIDTH, n_labels]` logits: each is the
-/// score of the span of `width + 1` words from `first`, for one label. Keeps
-/// the spans scoring at least `threshold` that end within the window, as
-/// byte ranges (`words` being the window's words' ones).
+/// Reads one window's [`Candidates`]: each the score of a span of `words`
+/// (the window's words' byte ranges) for one label. Keeps the valid spans
+/// scoring at least `threshold` within the window, as byte ranges.
 fn decode(
-    shape: &[i64],
-    logits: &[f32],
+    candidates: &Candidates,
     words: &[Range<usize>],
     n_labels: usize,
     threshold: f32,
 ) -> Result<Vec<Span>> {
-    let expected = [1, words.len() as i64, MAX_WIDTH as i64, n_labels as i64];
-    if shape != expected || logits.len() != words.len() * MAX_WIDTH * n_labels {
+    let per_label = match *candidates.shape {
+        [1, labels, per_label] if usize::try_from(labels).ok() == Some(n_labels) => {
+            usize::try_from(per_label).ok()
+        }
+        _ => None,
+    };
+    let Some(per_label) = per_label.filter(|&per_label| {
+        let count = n_labels * per_label;
+        candidates.logits.len() == count
+            && candidates.valid.len() == count
+            && candidates.indices.len() == count * 2
+    }) else {
         return Err(ErrorKind::InvalidModel(format!(
-            "the GLiNER model returned logits of shape {shape:?}, not {expected:?}"
+            "the GLiNER span head returned {} logits of shape {:?}, {} candidates and {} validities for {n_labels} labels",
+            candidates.logits.len(),
+            candidates.shape,
+            candidates.indices.len(),
+            candidates.valid.len(),
         ))
         .into());
-    }
+    };
 
     let mut spans = Vec::new();
-    for (i, logit) in logits.iter().enumerate() {
+    for (k, logit) in candidates.logits.iter().enumerate() {
         let score = 1.0 / (1.0 + (-logit).exp());
-        let (label, rest) = (i % n_labels, i / n_labels);
-        let (width, first) = (rest % MAX_WIDTH, rest / MAX_WIDTH);
-        if score >= threshold && first + width < words.len() {
+        if !candidates.valid[k] || score < threshold {
+            continue;
+        }
+        let (Ok(start), Ok(end)) = (
+            usize::try_from(candidates.indices[k * 2]),
+            usize::try_from(candidates.indices[k * 2 + 1]),
+        ) else {
+            continue;
+        };
+        if start < end && end <= words.len() {
             spans.push(Span {
-                label,
-                bytes: words[first].start..words[first + width].end,
+                label: k / per_label,
+                bytes: words[start].start..words[end - 1].end,
                 score,
             });
         }
@@ -592,7 +796,7 @@ mod tests {
     }
 
     #[test]
-    fn split_words_splits_like_gliner() {
+    fn split_words_splits_like_gliner2() {
         assert_eq!(
             words("Net à payer : 1 234,56 € (jean-pierre_x) -"),
             [
@@ -614,6 +818,26 @@ mod tests {
     }
 
     #[test]
+    fn split_words_keeps_urls_emails_and_handles_whole() {
+        assert_eq!(
+            words(
+                "See https://example.org/a?b=1, www.example.org or write to a.b-c@example.fr @fyde_lab."
+            ),
+            [
+                "See",
+                "https://example.org/a?b=1,",
+                "www.example.org",
+                "or",
+                "write",
+                "to",
+                "a.b-c@example.fr",
+                "@fyde_lab",
+                "."
+            ]
+        );
+    }
+
+    #[test]
     fn split_words_returns_byte_ranges_in_multibyte_text() {
         let text = "Échéance\u{a0}: 15 février — 日本語テキスト";
 
@@ -630,23 +854,20 @@ mod tests {
     #[test]
     fn split_words_joins_words_across_hyphens_and_underscores() {
         assert_eq!(
-            words("Saint-Étienne-du-Rouvray n_facture __init__ a_-b _"),
+            words("Saint-Étienne-du-Rouvray n_facture __init__ a--b -a a- _"),
             [
                 "Saint-Étienne-du-Rouvray",
                 "n_facture",
                 "__init__",
-                "a_-b",
+                "a",
+                "-",
+                "-",
+                "b",
+                "-",
+                "a",
+                "a",
+                "-",
                 "_"
-            ]
-        );
-    }
-
-    #[test]
-    fn split_words_keeps_hyphens_not_between_two_words_apart() {
-        assert_eq!(
-            words("-a a- a--b a-€ a - b"),
-            [
-                "-", "a", "a", "-", "a", "-", "-", "b", "a", "-", "€", "a", "-", "b"
             ]
         );
     }
@@ -669,9 +890,8 @@ mod tests {
     }
 
     #[test]
-    fn windows_overlap_by_max_width_words() {
-        assert_eq!(windows(700), [0..320, 308..628, 616..700]);
-        assert_eq!(OVERLAP, MAX_WIDTH);
+    fn windows_overlap_by_64_words() {
+        assert_eq!(windows(1000), [0..384, 320..704, 640..1000]);
     }
 
     #[test]
@@ -684,7 +904,7 @@ mod tests {
                 end: WINDOW
             }]
         );
-        assert_eq!(windows(WINDOW + 1), [0..320, 308..321]);
+        assert_eq!(windows(WINDOW + 1), [0..384, 320..385]);
     }
 
     #[test]
@@ -692,52 +912,136 @@ mod tests {
         assert!(windows(0).is_empty());
     }
 
-    #[test]
-    fn prompt_puts_ent_before_each_label_and_sep_last() {
-        assert_eq!(prompt(&[vec![7, 8], vec![9]]), [ENT, 7, 8, ENT, 9, SEP]);
-        assert_eq!(prompt(&[]), [SEP]);
+    const SPECIAL: Special = Special {
+        prompt: 900,
+        entity: 901,
+        sep_text: 902,
+    };
+
+    /// A tokenizer turning each piece into one token per character, its
+    /// code point, recording the pieces it's given.
+    fn char_tokenizer(pieces: &mut Vec<String>) -> impl FnMut(&str) -> Result<Vec<u32>> + '_ {
+        move |piece| {
+            pieces.push(piece.to_string());
+            Ok(piece.chars().map(u32::from).collect())
+        }
+    }
+
+    fn label(name: &str, description: Option<&str>) -> Label {
+        Label {
+            name: name.to_string(),
+            description: description.map(str::to_string),
+        }
     }
 
     #[test]
-    fn build_inputs_numbers_each_words_first_token() {
-        // Three words: the second is split into three tokens.
-        let inputs = build_inputs(
-            &[ENT, 5, SEP],
-            &[10, 11, 12, 13, 14],
-            &[Some(0), Some(1), Some(1), Some(1), Some(2)],
-            1,
-            3,
+    fn prompt_lists_each_label_after_an_entity_token() {
+        let mut pieces = Vec::new();
+
+        let prompt = prompt(
+            &[label("ab", None), label("c", None)],
+            SPECIAL,
+            char_tokenizer(&mut pieces),
+        )
+        .unwrap();
+
+        let (open, close) = (u32::from('('), u32::from(')'));
+        let task: Vec<u32> = TASK.chars().map(u32::from).collect();
+        let mut expected = vec![open, SPECIAL.prompt];
+        expected.extend(&task);
+        expected.extend([open, SPECIAL.entity, u32::from('a'), u32::from('b')]);
+        expected.extend([
+            SPECIAL.entity,
+            u32::from('c'),
+            close,
+            close,
+            SPECIAL.sep_text,
+        ]);
+        assert_eq!(prompt.ids, expected);
+        let entity = 2 + task.len() + 1;
+        assert_eq!(prompt.queries, [entity, entity + 3]);
+        assert!(
+            prompt
+                .queries
+                .iter()
+                .all(|&q| prompt.ids[q] == SPECIAL.entity)
         );
-
-        assert_eq!(inputs.input_ids, [ENT, 5, SEP, 10, 11, 12, 13, 14, 1]);
-        assert_eq!(inputs.words_mask, [0, 0, 0, 1, 2, 0, 0, 3, 0]);
+        assert_eq!(pieces, ["(", "entities", "(", "ab", "c", ")", ")"]);
     }
 
     #[test]
-    fn build_inputs_leaves_tokens_of_no_word_unnumbered() {
-        let inputs = build_inputs(&[SEP], &[10, 11, 12], &[Some(0), None, Some(1)], 1, 2);
+    fn prompt_describes_labels_after_the_task_in_its_piece() {
+        let mut pieces = Vec::new();
 
-        assert_eq!(inputs.words_mask, [0, 1, 0, 2, 0]);
-    }
+        prompt(
+            &[
+                label("supplier", Some("the seller, not the customer")),
+                label("invoice date", None),
+                label("total", Some("tax included")),
+            ],
+            SPECIAL,
+            char_tokenizer(&mut pieces),
+        )
+        .unwrap();
 
-    #[test]
-    fn build_inputs_lists_max_width_spans_per_word_masking_those_past_the_end() {
-        let inputs = build_inputs(&[SEP], &[10, 11], &[Some(0), Some(1)], 1, 2);
-
-        assert_eq!(inputs.span_mask.len(), 2 * MAX_WIDTH);
-        assert_eq!(inputs.span_idx.len(), 2 * MAX_WIDTH * 2);
-        assert_eq!(&inputs.span_idx[..6], [0, 0, 0, 1, 0, 2]);
         assert_eq!(
-            &inputs.span_idx[MAX_WIDTH * 2..MAX_WIDTH * 2 + 4],
-            [1, 1, 1, 2]
+            pieces[1],
+            "entities [DESCRIPTION] supplier: the seller, not the customer \
+             [DESCRIPTION] total: tax included"
         );
+        assert_eq!(pieces[3..6], ["supplier", "invoice date", "total"]);
+    }
+
+    #[test]
+    fn prompt_fails_with_context_when_tokenizing_fails() {
+        let err = prompt(&[label("total", None)], SPECIAL, |piece| {
+            if piece == "total" {
+                Err(ErrorKind::InvalidModel("no".to_string()).into())
+            } else {
+                Ok(Vec::new())
+            }
+        })
+        .unwrap_err();
+
+        assert!(err.has_context());
+        assert!(err.to_string().contains("\"total\""), "{err}");
+    }
+
+    #[test]
+    fn encoder_ids_point_at_each_words_first_token() {
+        let (ids, firsts) = encoder_ids(&[7, 8], &[vec![10], vec![11, 12, 13], vec![], vec![14]]);
+
+        assert_eq!(ids, [7, 8, 10, 11, 12, 13, 14]);
+        // The third word has no token: it points at the fourth's.
+        assert_eq!(firsts, [2, 3, 6, 6]);
+    }
+
+    #[test]
+    fn gather_takes_rows_clamping_past_the_last() {
+        let hidden = [0.0, 0.1, 1.0, 1.1, 2.0, 2.1];
+
         assert_eq!(
-            inputs.span_mask.iter().filter(|&&kept| kept).count(),
-            3,
-            "[0, 0], [0, 1] and [1, 1]"
+            gather(&hidden, 2, &[2, 0, 5]),
+            [2.0, 2.1, 0.0, 0.1, 2.0, 2.1]
         );
-        assert!(inputs.span_mask[0] && inputs.span_mask[1] && !inputs.span_mask[2]);
-        assert!(inputs.span_mask[MAX_WIDTH] && !inputs.span_mask[MAX_WIDTH + 1]);
+        assert!(gather(&hidden, 2, &[]).is_empty());
+    }
+
+    #[test]
+    fn hidden_width_checks_the_encoders_shape() {
+        assert_eq!(hidden_width(&[1, 3, 4], 3, 12).unwrap(), 4);
+
+        for (shape, values) in [
+            (vec![1, 3, 4], 11),
+            (vec![1, 2, 4], 12),
+            (vec![2, 3, 4], 12),
+            (vec![1, 12], 12),
+            (vec![1, 3, 0], 0),
+        ] {
+            let err = hidden_width(&shape, 3, values).unwrap_err();
+
+            assert_eq!(err.code(), ErrorCode::ModelLoadFailed, "{shape:?}");
+        }
     }
 
     fn declared(names: &[&str]) -> Vec<String> {
@@ -746,21 +1050,25 @@ mod tests {
 
     #[test]
     fn select_inputs_passes_only_the_declared_inputs() {
-        let built = vec![("input_ids", 1), ("attention_mask", 2), ("span_mask", 3)];
+        let built = vec![
+            ("input_ids", 1),
+            ("attention_mask", 2),
+            ("token_type_ids", 3),
+        ];
 
-        let selected = select_inputs(&declared(&["span_mask", "input_ids"]), built).unwrap();
+        let selected = select_inputs(&declared(&["attention_mask", "input_ids"]), built).unwrap();
 
-        assert_eq!(selected, [("input_ids", 1), ("span_mask", 3)]);
+        assert_eq!(selected, [("input_ids", 1), ("attention_mask", 2)]);
     }
 
     #[test]
     fn select_inputs_fails_on_an_input_it_doesnt_build() {
         let built = vec![("input_ids", 1)];
 
-        let err = select_inputs(&declared(&["input_ids", "token_type_ids"]), built).unwrap_err();
+        let err = select_inputs(&declared(&["input_ids", "position_ids"]), built).unwrap_err();
 
         assert_eq!(err.code(), ErrorCode::ModelLoadFailed);
-        assert!(err.to_string().contains("token_type_ids"), "{err}");
+        assert!(err.to_string().contains("position_ids"), "{err}");
     }
 
     /// The logit whose sigmoid is `score`.
@@ -768,19 +1076,32 @@ mod tests {
         (score / (1.0 - score)).ln()
     }
 
-    /// Logits for `n_words` words and `n_labels` labels, all scoring 0.01
-    /// but `scores`' `((first, width, label), score)`.
-    fn logits(
-        n_words: usize,
+    /// Candidates for `n_labels` labels, each `[start, end)` of `spans`
+    /// for every label, all scoring 0.01 but `scores`' `((label, span),
+    /// score)`. `invalid` candidates (`(label, span)`) aren't valid.
+    fn candidates(
         n_labels: usize,
-        scores: &[((usize, usize, usize), f32)],
-    ) -> (Vec<i64>, Vec<f32>) {
-        let mut values = vec![logit(0.01); n_words * MAX_WIDTH * n_labels];
-        for &((first, width, label), score) in scores {
-            values[(first * MAX_WIDTH + width) * n_labels + label] = logit(score);
+        spans: &[(i64, i64)],
+        scores: &[((usize, usize), f32)],
+        invalid: &[(usize, usize)],
+    ) -> Candidates {
+        let count = n_labels * spans.len();
+        let mut logits = vec![logit(0.01); count];
+        for &((label, span), score) in scores {
+            logits[label * spans.len() + span] = logit(score);
         }
-        let shape = vec![1, n_words as i64, MAX_WIDTH as i64, n_labels as i64];
-        (shape, values)
+        let mut valid = vec![true; count];
+        for &(label, span) in invalid {
+            valid[label * spans.len() + span] = false;
+        }
+        Candidates {
+            shape: vec![1, n_labels as i64, spans.len() as i64],
+            logits,
+            indices: (0..n_labels)
+                .flat_map(|_| spans.iter().flat_map(|&(start, end)| [start, end]))
+                .collect(),
+            valid,
+        }
     }
 
     fn assert_spans(actual: &[Span], expected: &[(usize, Range<usize>, f32)]) {
@@ -792,93 +1113,115 @@ mod tests {
     }
 
     #[test]
-    fn decode_reads_each_logit_as_first_word_width_and_label() {
+    fn decode_reads_each_candidate_of_each_label_as_a_word_range() {
         let words = [0..3, 4..7, 8..11, 12..15];
-        let (shape, values) = logits(
-            4,
-            3,
-            &[((0, 0, 2), 0.9), ((1, 2, 1), 0.8), ((2, 1, 0), 0.7)],
+        let found = candidates(
+            2,
+            &[(0, 1), (1, 4), (2, 3)],
+            &[((0, 1), 0.9), ((1, 0), 0.8), ((1, 2), 0.7)],
+            &[],
         );
 
-        let spans = decode(&shape, &values, &words, 3, 0.5).unwrap();
+        let spans = decode(&found, &words, 2, 0.5).unwrap();
 
-        assert_spans(&spans, &[(2, 0..3, 0.9), (1, 4..15, 0.8), (0, 8..15, 0.7)]);
+        assert_spans(&spans, &[(0, 4..15, 0.9), (1, 0..3, 0.8), (1, 8..11, 0.7)]);
     }
 
     #[test]
-    fn decode_keeps_scores_at_or_above_the_threshold() {
+    fn decode_keeps_valid_scores_at_or_above_the_threshold() {
         let words = [0..1, 2..3];
-        let (shape, values) = logits(
-            2,
+        let found = candidates(
             1,
-            &[((0, 0, 0), 0.6), ((0, 1, 0), 0.5), ((1, 0, 0), 0.4)],
+            &[(0, 1), (0, 2), (1, 2)],
+            &[((0, 0), 0.6), ((0, 1), 0.5), ((0, 2), 0.4)],
+            &[],
+        );
+        assert_spans(
+            &decode(&found, &words, 1, 0.5).unwrap(),
+            &[(0, 0..1, 0.6), (0, 0..3, 0.5)],
         );
 
-        let spans = decode(&shape, &values, &words, 1, 0.5).unwrap();
-
-        assert_spans(&spans, &[(0, 0..1, 0.6), (0, 0..3, 0.5)]);
+        let found = candidates(
+            1,
+            &[(0, 1), (0, 2)],
+            &[((0, 0), 0.9), ((0, 1), 0.9)],
+            &[(0, 0)],
+        );
+        assert_spans(&decode(&found, &words, 1, 0.5).unwrap(), &[(0, 0..3, 0.9)]);
     }
 
     #[test]
-    fn decode_drops_spans_past_the_end_of_the_window() {
+    fn decode_drops_candidates_outside_the_window_or_empty() {
         let words = [0..1, 2..3];
-        // Word 1 spanning 2 words, and word 0 spanning MAX_WIDTH, both end
-        // past the last word.
-        let (shape, values) = logits(
-            2,
+        let found = candidates(
             1,
+            &[(1, 3), (-1, 1), (1, 1), (2, 1), (1, 2)],
             &[
-                ((1, 1, 0), 0.99),
-                ((0, MAX_WIDTH - 1, 0), 0.99),
-                ((1, 0, 0), 0.9),
+                ((0, 0), 0.99),
+                ((0, 1), 0.99),
+                ((0, 2), 0.99),
+                ((0, 3), 0.99),
+                ((0, 4), 0.9),
             ],
+            &[],
         );
 
-        let spans = decode(&shape, &values, &words, 1, 0.5).unwrap();
+        let spans = decode(&found, &words, 1, 0.5).unwrap();
 
         assert_spans(&spans, &[(0, 2..3, 0.9)]);
     }
 
     #[test]
-    fn decode_rejects_logits_of_the_wrong_shape() {
+    fn decode_rejects_candidates_that_dont_match_the_labels() {
         let words = [0..1, 2..3];
-        let (_, values) = logits(2, 2, &[]);
+        let good = candidates(2, &[(0, 1), (1, 2)], &[], &[]);
+        let mut bad = Vec::new();
+        for shape in [vec![1, 3, 2], vec![2, 2, 2], vec![1, 4], vec![1, 2, 3]] {
+            bad.push(Candidates {
+                shape,
+                ..good.clone()
+            });
+        }
+        let mut short = good.clone();
+        short.logits.pop();
+        bad.push(short);
+        let mut short = good.clone();
+        short.indices.pop();
+        bad.push(short);
+        let mut short = good.clone();
+        short.valid.pop();
+        bad.push(short);
 
-        for shape in [
-            vec![1, 3, MAX_WIDTH as i64, 2],
-            vec![1, 2, 8, 2],
-            vec![1, 2, MAX_WIDTH as i64, 3],
-            vec![2, 2, MAX_WIDTH as i64, 2],
-            vec![1, 2 * MAX_WIDTH as i64, 2],
-        ] {
-            let err = decode(&shape, &values, &words, 2, 0.5).unwrap_err();
+        for candidates in bad {
+            let err = decode(&candidates, &words, 2, 0.5).unwrap_err();
 
-            assert_eq!(err.code(), ErrorCode::ModelLoadFailed, "{shape:?}");
+            assert_eq!(err.code(), ErrorCode::ModelLoadFailed, "{candidates:?}");
         }
     }
 
-    #[test]
-    fn decode_rejects_values_that_dont_match_the_shape() {
-        let words = [0..1, 2..3];
-        let (shape, mut values) = logits(2, 2, &[]);
-        values.pop();
-
-        let err = decode(&shape, &values, &words, 2, 0.5).unwrap_err();
-
-        assert_eq!(err.code(), ErrorCode::ModelLoadFailed);
-    }
-
-    /// `n` words `w0 w1 …`.
+    /// `n` words `W0 W1 …`.
     fn numbered_words(n: usize) -> String {
         (0..n)
-            .map(|i| format!("w{i}"))
+            .map(|i| format!("W{i}"))
             .collect::<Vec<_>>()
             .join(" ")
     }
 
+    /// Candidates for every one-word span of a window of `n_words`, for
+    /// `n_labels` labels, all scoring 0.01 but `scores`' `((label, word),
+    /// score)`.
+    fn word_candidates(
+        n_words: usize,
+        n_labels: usize,
+        scores: &[((usize, usize), f32)],
+    ) -> Candidates {
+        let spans: Vec<(i64, i64)> = (0..n_words as i64).map(|i| (i, i + 1)).collect();
+        candidates(n_labels, &spans, scores, &[])
+    }
+
     #[test]
-    fn find_spans_reads_overlapping_windows_and_maps_spans_back_to_the_text() {
-        let text = numbered_words(700);
+    fn find_spans_reads_overlapping_windows_of_lowercased_words_and_maps_spans_back() {
+        let text = format!("{}.", numbered_words(1000));
         let mut calls = Vec::new();
 
         let spans = find_spans(&text, 2, 0.5, usize::MAX, |words| {
@@ -888,58 +1231,88 @@ mod tests {
                     .map(|word| word.to_string())
                     .collect::<Vec<_>>(),
             );
-            // The first word of each window, alone, for label 1; the second
-            // window also gets its last two words for label 0.
+            // The first word of each window for label 1; the second window
+            // also gets its last word for label 0.
             let scores: &[_] = match calls.len() {
-                1 => &[((0, 0, 1), 0.6)],
-                2 => &[((0, 0, 1), 0.7), ((318, 1, 0), 0.9)],
-                _ => &[((0, 0, 1), 0.8)],
+                1 => &[((1, 0), 0.6)],
+                2 => &[((1, 0), 0.7), ((0, 383), 0.9)],
+                _ => &[((1, 0), 0.8)],
             };
-            Ok(logits(words.len(), 2, scores))
+            Ok(word_candidates(words.len(), 2, scores))
         })
         .unwrap();
 
         let firsts: Vec<_> = calls.iter().map(|call| call[0].as_str()).collect();
         let lens: Vec<_> = calls.iter().map(Vec::len).collect();
-        assert_eq!(firsts, ["w0", "w308", "w616"]);
-        assert_eq!(lens, [320, 320, 84]);
+        assert_eq!(firsts, ["w0", "w320", "w640"]);
+        // 1000 words and the final period.
+        assert_eq!(lens, [384, 384, 361]);
         let texts: Vec<_> = spans
             .iter()
             .map(|span| (span.label, &text[span.bytes.clone()]))
             .collect();
-        assert_eq!(
-            texts,
-            [(0, "w626 w627"), (1, "w616"), (1, "w308"), (1, "w0")]
-        );
+        assert_eq!(texts, [(0, "W703"), (1, "W640"), (1, "W320"), (1, "W0")]);
+    }
+
+    #[test]
+    fn find_spans_ends_a_text_with_a_period_but_finds_no_span_in_it() {
+        let text = "Total 12";
+        let mut read = Vec::new();
+
+        let spans = find_spans(text, 1, 0.5, usize::MAX, |words| {
+            read.extend(words.iter().map(|word| word.to_string()));
+            // "12", then "12 .", then ".".
+            Ok(candidates(
+                1,
+                &[(1, 2), (1, 3), (2, 3)],
+                &[((0, 0), 0.6), ((0, 1), 0.9), ((0, 2), 0.9)],
+                &[],
+            ))
+        })
+        .unwrap();
+
+        assert_eq!(read, ["total", "12", "."]);
+        assert_spans(&spans, &[(0, 6..8, 0.6)]);
+
+        for text in ["Total 12.", "Total 12!", "Total 12?"] {
+            let mut read = Vec::new();
+            find_spans(text, 1, 0.5, usize::MAX, |words| {
+                read.extend(words.iter().map(|word| word.to_string()));
+                Ok(word_candidates(words.len(), 1, &[]))
+            })
+            .unwrap();
+
+            assert_eq!(read.len(), 3, "{text:?}: {read:?}");
+        }
     }
 
     #[test]
     fn find_spans_reads_only_the_first_max_words() {
-        let text = numbered_words(400);
+        let text = numbered_words(500);
         let mut read = Vec::new();
 
-        find_spans(&text, 1, 0.5, 330, |words| {
+        find_spans(&text, 1, 0.5, 400, |words| {
             read.push((words[0].to_string(), words.len()));
-            Ok(logits(words.len(), 1, &[]))
+            Ok(word_candidates(words.len(), 1, &[]))
         })
         .unwrap();
 
-        assert_eq!(read, [("w0".to_string(), 320), ("w308".to_string(), 22)]);
+        assert_eq!(read, [("w0".to_string(), 384), ("w320".to_string(), 80)]);
     }
 
     #[test]
     fn find_spans_returns_the_best_first_across_windows() {
-        let text = numbered_words(330);
+        let text = numbered_words(400);
         let mut call = 0;
 
         let spans = find_spans(&text, 1, 0.1, usize::MAX, |words| {
             call += 1;
             let scores: &[_] = if call == 1 {
-                &[((0, 0, 0), 0.3), ((5, 0, 0), 0.9)]
+                &[((0, 0), 0.3), ((0, 5), 0.9)]
             } else {
-                &[((0, 0, 0), 0.6)]
+                &[((0, 0), 0.6)]
             };
-            Ok(logits(words.len(), 1, scores))
+            Ok(word_candidates(words.len(), 1, scores))
         })
         .unwrap();
 
@@ -952,7 +1325,7 @@ mod tests {
 
     #[test]
     fn find_spans_never_runs_the_model_without_a_word_or_a_label() {
-        let never = |_: &[&str]| -> Result<(Vec<i64>, Vec<f32>)> { panic!("ran the model") };
+        let never = |_: &[&str]| -> Result<Candidates> { panic!("ran the model") };
 
         assert!(
             find_spans(" \n ", 1, 0.5, usize::MAX, never)
@@ -968,28 +1341,15 @@ mod tests {
     }
 
     #[test]
-    fn find_spans_fails_with_context_on_logits_of_the_wrong_shape() {
+    fn find_spans_fails_with_context_on_candidates_of_the_wrong_shape() {
         let err = find_spans("a b", 1, 0.5, usize::MAX, |words| {
-            Ok(logits(words.len() + 1, 1, &[]))
+            Ok(word_candidates(words.len(), 2, &[]))
         })
         .unwrap_err();
 
         assert_eq!(err.code(), ErrorCode::ModelLoadFailed);
         assert!(err.has_context());
-        assert!(err.to_string().contains("0..2"), "{err}");
-    }
-
-    #[test]
-    fn find_spans_fails_with_context_on_an_unknown_model_input() {
-        let err = find_spans("a b", 1, 0.5, usize::MAX, |_| {
-            select_inputs(&declared(&["token_type_ids"]), vec![("input_ids", ())])?;
-            unreachable!("token_type_ids is never built")
-        })
-        .unwrap_err();
-
-        assert_eq!(err.code(), ErrorCode::ModelLoadFailed);
-        assert!(err.has_context());
-        assert!(err.to_string().contains("token_type_ids"), "{err}");
+        assert!(err.to_string().contains("0..3"), "{err}");
     }
 
     #[test]
@@ -1088,7 +1448,7 @@ mod tests {
     async fn spans_fails_and_can_be_retried_when_the_model_cant_be_fetched() {
         let (_file, models) = unusable_models();
         let gliner = OnnxGliner::new(models, Duration::from_secs(60));
-        let spans = || gliner.spans("Total : 12 €".into(), vec!["total".into()], 0.5, 100);
+        let spans = || gliner.spans("Total : 12 €".into(), vec![label("total", None)], 0.5, 100);
 
         let err = spans().await.unwrap_err();
         assert!(err.has_context());
@@ -1116,12 +1476,12 @@ mod tests {
     async fn spans_never_fetches_the_model_with_nothing_to_look_for() {
         let (_file, models) = unusable_models();
         let gliner = OnnxGliner::new(models, Duration::from_secs(60));
-        let label = || vec!["total".to_string()];
+        let labels = || vec![label("total", None)];
 
         for (text, labels, max_words) in [
             ("Total : 12 €", vec![], 100),
-            (" \n\t", label(), 100),
-            ("Total : 12 €", label(), 0),
+            (" \n\t", labels(), 100),
+            ("Total : 12 €", labels(), 0),
         ] {
             let spans = gliner.spans(text.into(), labels, 0.5, max_words).await;
 
@@ -1150,11 +1510,11 @@ mod tests {
         Montant total TTC : 180,00 €\n\
         Payable à réception par virement.";
 
-    /// Downloads GLiNER-X small (see [`real_models`]) and looks for the
-    /// total of a synthetic invoice.
+    /// Downloads GLiNER2.5 multi (see [`real_models`]) and looks for the
+    /// total and date of a synthetic French invoice, with English labels.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "downloads a 173 MB model from Hugging Face"]
-    async fn gliner_x_small_finds_the_total_of_an_invoice() {
+    #[ignore = "downloads a 1.1 GB model from Hugging Face"]
+    async fn gliner2_5_finds_the_total_of_an_invoice() {
         let (_temp, models) = real_models();
         let gliner = OnnxGliner::new(models, Duration::from_secs(60));
 
@@ -1162,8 +1522,8 @@ mod tests {
             .spans(
                 INVOICE.to_string(),
                 vec![
-                    "montant total TTC".to_string(),
-                    "date de facture".to_string(),
+                    label("total amount including tax", None),
+                    label("invoice date", Some("date the invoice was issued")),
                 ],
                 0.3,
                 usize::MAX,
@@ -1187,11 +1547,11 @@ mod tests {
         assert!(found.windows(2).all(|pair| pair[0].2 >= pair[1].2));
     }
 
-    /// Like [`gliner_x_small_finds_the_total_of_an_invoice`], with the total
+    /// Like [`gliner2_5_finds_the_total_of_an_invoice`], with the total
     /// pushed past the first window by a long preamble.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "downloads a 173 MB model from Hugging Face"]
-    async fn gliner_x_small_finds_the_total_of_an_invoice_past_the_first_window() {
+    #[ignore = "downloads a 1.1 GB model from Hugging Face"]
+    async fn gliner2_5_finds_the_total_of_an_invoice_past_the_first_window() {
         let (_temp, models) = real_models();
         let gliner = OnnxGliner::new(models, Duration::from_secs(60));
         let preamble = "Conditions générales : les marchandises voyagent aux risques du \
@@ -1203,7 +1563,7 @@ mod tests {
         let spans = gliner
             .spans(
                 text.clone(),
-                vec!["montant total TTC".to_string()],
+                vec![label("total amount including tax", None)],
                 0.3,
                 usize::MAX,
             )

@@ -7,13 +7,24 @@ use regex::Regex;
 
 use super::super::DocumentType;
 use super::super::attributes::Attribute;
-use super::super::gliner::{Span, SpanFinder};
+use super::super::gliner::{Label, Span, SpanFinder};
 use super::{EXTRACTION_RETRY_AFTER, Service, currency};
 use crate::{ErrorContext as _, Result};
 
-/// Spans scoring lower are ignored. GLiNER's default is 0.5; this one keeps
-/// weaker candidates since only one value per attribute is kept anyway.
+// The labels, decoys, descriptions, thresholds and selection rules below
+// are the ones tuned in the `attributes` repository's `pocs/gliner2`
+// (`configs/best_fr_statements.json` for French documents,
+// `configs/best_en.json` for the others): change them only by tuning them
+// again there.
+
+/// Spans scoring lower are ignored, for a label not tuned otherwise.
+/// GLiNER's default is 0.5; this one keeps weaker candidates since only
+/// one value per attribute is kept anyway.
 const THRESHOLD: f32 = 0.3;
+
+/// The threshold of a label never extracted, but still asked for: which
+/// labels are asked for changes the scores of every one.
+const NEVER: f32 = f32::INFINITY;
 
 /// Attribute values sit at the top of documents; reading further only costs
 /// time.
@@ -23,6 +34,89 @@ const MAX_WORDS: usize = 1200;
 /// none anywhere (see [`document_currency`]): the documents read are mostly
 /// French.
 const DEFAULT_CURRENCY: &str = "EUR";
+
+/// The language a document's thresholds and descriptions are tuned for.
+/// Labels and decoys are the same, in English, whatever the document's
+/// language, so extraction works for documents in any.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Language {
+    French,
+    /// Any other language, or an unknown one.
+    English,
+}
+
+impl Language {
+    /// The tuning for a document written in `language` (ISO 639-1, see
+    /// `documents::language`): English, the fallback, unless it's French.
+    fn of(language: Option<&str>) -> Self {
+        match language {
+            Some("fr") => Self::French,
+            _ => Self::English,
+        }
+    }
+}
+
+/// How a label is asked for in the documents of one [`Language`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Tuning {
+    /// Its spans scoring lower are ignored.
+    threshold: f32,
+    /// What it means, sent to GLiNER2 along with it.
+    description: Option<&'static str>,
+}
+
+/// A label GLiNER2 is asked for, a target's or a decoy's: a short entity
+/// type works better than a sentence.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Asked {
+    label: &'static str,
+    french: Tuning,
+    english: Tuning,
+}
+
+const fn asked(label: &'static str) -> Asked {
+    let tuning = Tuning {
+        threshold: THRESHOLD,
+        description: None,
+    };
+    Asked {
+        label,
+        french: tuning,
+        english: tuning,
+    }
+}
+
+impl Asked {
+    /// Its spans need `french` in French documents, `english` in others.
+    const fn thresholds(mut self, french: f32, english: f32) -> Self {
+        self.french.threshold = french;
+        self.english.threshold = english;
+        self
+    }
+
+    /// It's described as `description` in documents of any language.
+    const fn described(self, description: &'static str) -> Self {
+        self.described_in_french(description)
+            .described_in_english(description)
+    }
+
+    const fn described_in_french(mut self, description: &'static str) -> Self {
+        self.french.description = Some(description);
+        self
+    }
+
+    const fn described_in_english(mut self, description: &'static str) -> Self {
+        self.english.description = Some(description);
+        self
+    }
+
+    fn tuning(&self, language: Language) -> Tuning {
+        match language {
+            Language::French => self.french,
+            Language::English => self.english,
+        }
+    }
+}
 
 /// What an attribute's span is parsed as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,7 +134,22 @@ enum Kind {
     Text,
 }
 
+/// Which of an attribute's spans is its value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pick {
+    /// The best-scored one.
+    Best,
+    /// Of an amount or a year, the largest of its spans above its
+    /// threshold, still free when its best one comes (an invoice's total,
+    /// next to the subtotals and taxes it adds up).
+    Largest,
+    /// Likewise, the smallest (a tax notice's income year, next to the
+    /// year it's issued in).
+    Smallest,
+}
+
 /// An attribute looked for.
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct Target {
     /// The name its value is stored under, or the prefix of its two names
     /// for a [`Kind::Period`]: each a default attribute definition (see
@@ -48,44 +157,117 @@ struct Target {
     /// `kind` gives it.
     name: &'static str,
     kind: Kind,
-    /// What GLiNER is asked to find: a short entity type works better than
-    /// a sentence.
-    label: &'static str,
+    asked: Asked,
+    /// A [`Kind::Text`] span reading as only this or its label is no value
+    /// but a caption ("Employer" for "employer company name").
+    caption: &'static str,
+    pick: Pick,
 }
 
 const fn target(name: &'static str, kind: Kind, label: &'static str) -> Target {
-    Target { name, kind, label }
+    Target {
+        name,
+        kind,
+        asked: asked(label),
+        caption: label,
+        pick: Pick::Best,
+    }
+}
+
+impl Target {
+    const fn thresholds(mut self, french: f32, english: f32) -> Self {
+        self.asked = self.asked.thresholds(french, english);
+        self
+    }
+
+    const fn described(mut self, description: &'static str) -> Self {
+        self.asked = self.asked.described(description);
+        self
+    }
+
+    const fn described_in_english(mut self, description: &'static str) -> Self {
+        self.asked = self.asked.described_in_english(description);
+        self
+    }
+
+    const fn caption(mut self, caption: &'static str) -> Self {
+        self.caption = caption;
+        self
+    }
+
+    const fn pick(mut self, pick: Pick) -> Self {
+        self.pick = pick;
+        self
+    }
+
+    /// `raw` (a span's whitespace-collapsed text) as this target's value,
+    /// `None` if it doesn't read as its kind or is only its caption. An
+    /// amount written without a currency is in `currency`.
+    fn value(&self, raw: &str, currency: &'static str) -> Option<Value> {
+        let letters = |s: &str| -> String {
+            s.chars()
+                .filter(|c| c.is_alphanumeric())
+                .flat_map(char::to_lowercase)
+                .collect()
+        };
+        if self.kind == Text
+            && [self.asked.label, self.caption]
+                .iter()
+                .any(|caption| letters(caption) == letters(raw))
+        {
+            return None;
+        }
+        Value::parse(self.kind, raw, currency)
+    }
 }
 
 /// Asked for alongside the attributes but never reported: look-alikes (an
 /// id, a company's share capital) that GLiNER would otherwise take for an
 /// attribute. Taking their span first keeps it from being one.
-const DECOYS: &[&str] = &[
-    "capital social",
-    "numéro de TVA intracommunautaire",
-    "numéro SIRET",
-    "numéro de sécurité sociale",
-    "numéro de référence",
-    "taux",
+const DECOYS: &[Asked] = &[
+    asked("share capital"),
+    asked("VAT number"),
+    asked("company registration number"),
+    asked("social security number"),
+    asked("reference number"),
+    asked("rate"),
 ];
 
 /// What to look for in the documents of a type.
+#[derive(Debug)]
 struct Class {
     targets: &'static [Target],
     /// Look-alikes specific to the type, asked for on top of [`DECOYS`].
-    decoys: &'static [&'static str],
+    decoys: &'static [Asked],
 }
 
 impl Class {
     /// Every label GLiNER is asked for: the targets', in order (so a span's
     /// label index is its target's), then the decoys'.
-    fn labels(&self) -> Vec<String> {
+    fn asked(&self) -> impl Iterator<Item = &Asked> {
         self.targets
             .iter()
-            .map(|target| target.label)
-            .chain(DECOYS.iter().chain(self.decoys).copied())
-            .map(str::to_string)
+            .map(|target| &target.asked)
+            .chain(DECOYS)
+            .chain(self.decoys)
+    }
+
+    /// The labels asked for, described as in `language`.
+    fn labels(&self, language: Language) -> Vec<Label> {
+        self.asked()
+            .map(|asked| Label {
+                name: asked.label.to_string(),
+                description: asked.tuning(language).description.map(str::to_string),
+            })
             .collect()
+    }
+
+    /// The lowest of the labels' thresholds in `language`: no span scoring
+    /// lower is ever used.
+    fn threshold(&self, language: Language) -> f32 {
+        self.asked()
+            .map(|asked| asked.tuning(language).threshold)
+            .fold(THRESHOLD, f32::min)
     }
 }
 
@@ -93,61 +275,101 @@ use Kind::{Amount, Date, Period, Text, Year};
 
 const INVOICE: Class = Class {
     targets: &[
-        target("issuer", Text, "fournisseur"),
-        target("reference", Text, "numéro de facture"),
-        target("issued_on", Date, "date de facture"),
-        target("total_amount", Amount, "montant total TTC"),
+        target("issuer", Text, "supplier")
+            .thresholds(0.55, 0.55)
+            .described_in_english("the seller, not the customer"),
+        target("reference", Text, "invoice number")
+            .thresholds(0.8, 0.8)
+            .described_in_english("the invoice's own number"),
+        target("issued_on", Date, "invoice date")
+            .thresholds(0.75, 0.3)
+            .described_in_english("date the invoice was issued"),
+        target("total_amount", Amount, "total amount including tax")
+            .thresholds(0.6, 0.5)
+            .described_in_english("final total to pay, tax included")
+            .pick(Pick::Largest),
     ],
-    decoys: &[],
+    decoys: &[
+        asked("customer").described_in_english("the buyer the invoice is addressed to"),
+        asked("insurer").described_in_english("an insurance company mentioned, not the seller"),
+        asked("late payment fee").described_in_english("penalty charged for paying late"),
+    ],
 };
 const PAYSLIP: Class = Class {
     targets: &[
-        target("employer", Text, "employeur"),
-        target("period", Period, "période de paie"),
-        target("gross_pay", Amount, "salaire brut total"),
-        target("net_pay", Amount, "net à payer"),
+        target("employer", Text, "employer company name")
+            .thresholds(0.7, 0.7)
+            .caption("employer"),
+        target("period", Period, "pay period").thresholds(0.1, 0.1),
+        target("gross_pay", Amount, "gross salary").thresholds(0.65, 0.65),
+        target("net_pay", Amount, "net pay").thresholds(0.45, 0.45),
     ],
-    decoys: &["salaire de base"],
+    decoys: &[
+        asked("base salary"),
+        asked("employee"),
+        asked("job title"),
+        asked("social contribution"),
+        asked("contribution fund"),
+        asked("social security ceiling"),
+        asked("year-to-date total").thresholds(0.5, 0.5),
+    ],
 };
 const TAX_NOTICE: Class = Class {
     targets: &[
-        target("tax_year", Year, "année des revenus"),
-        target("reference_tax_income", Amount, "revenu fiscal de référence"),
-        target("tax_amount", Amount, "montant de l'impôt"),
+        target("tax_year", Year, "income year")
+            .thresholds(THRESHOLD, 0.95)
+            .pick(Pick::Smallest),
+        target("reference_tax_income", Amount, "reference taxable income"),
+        target("tax_amount", Amount, "amount of your tax").thresholds(0.8, 0.55),
     ],
-    decoys: &[],
+    decoys: &[asked("fine amount"), asked("property tax amount")],
 };
+/// Tuned on French statements only: English ones get the default
+/// thresholds.
 const STATEMENT: Class = Class {
     targets: &[
-        target("bank", Text, "banque"),
-        target("statement_date", Date, "date du relevé"),
-        target("balance", Amount, "solde"),
+        target("bank", Text, "bank").thresholds(0.85, THRESHOLD),
+        target("statement_date", Date, "statement date").thresholds(NEVER, THRESHOLD),
+        target("balance", Amount, "new balance").thresholds(0.65, THRESHOLD),
     ],
-    decoys: &[],
+    decoys: &[
+        asked("previous balance"),
+        asked("account number"),
+        asked("transaction amount"),
+        asked("total of transactions"),
+    ],
 };
 const HEALTH_REIMBURSEMENT: Class = Class {
     targets: &[
-        target("insurer", Text, "organisme d'assurance maladie"),
-        target("care_date", Date, "date des soins"),
-        target("reimbursed_amount", Amount, "total remboursé"),
+        target("insurer", Text, "health insurer"),
+        target("care_date", Date, "date of care"),
+        target("reimbursed_amount", Amount, "total reimbursed"),
     ],
     decoys: &[],
 };
 const DONATION: Class = Class {
     targets: &[
-        target("organization", Text, "association"),
-        target("donation_date", Date, "date du don"),
-        target("donation_amount", Amount, "montant du don"),
+        target("organization", Text, "charity").thresholds(THRESHOLD, 0.95),
+        target("donation_date", Date, "donation date").thresholds(THRESHOLD, 0.85),
+        target("donation_amount", Amount, "donation amount").thresholds(THRESHOLD, 0.5),
     ],
     decoys: &[],
 };
 const GENERIC: Class = Class {
     targets: &[
-        target("issuer", Text, "organisme"),
-        target("document_date", Date, "date"),
-        target("amount", Amount, "montant"),
+        target("issuer", Text, "issuing organization")
+            .thresholds(NEVER, 0.95)
+            .described(
+                "the company, administration or organization that issued the document, not its recipient",
+            ),
+        target("document_date", Date, "document date")
+            .thresholds(0.95, NEVER)
+            .described("the date the document was issued"),
+        target("amount", Amount, "amount")
+            .thresholds(NEVER, NEVER)
+            .described("the document's main amount"),
     ],
-    decoys: &[],
+    decoys: &[asked("recipient"), asked("customer number")],
 };
 
 /// What to look for in a document of type `r#type`. `doc-ai-poc` chose by
@@ -196,6 +418,7 @@ impl Service for Extractor {
         &self,
         transcript: &str,
         r#type: Option<DocumentType>,
+        language: Option<String>,
     ) -> Result<BTreeMap<String, Attribute>> {
         if self
             .failed_at()
@@ -206,9 +429,15 @@ impl Service for Extractor {
         }
 
         let class = class(r#type);
+        let language = Language::of(language.as_deref());
         let spans = match self
             .spans
-            .spans(transcript.to_string(), class.labels(), THRESHOLD, MAX_WORDS)
+            .spans(
+                transcript.to_string(),
+                class.labels(language),
+                class.threshold(language),
+                MAX_WORDS,
+            )
             .await
         {
             Ok(spans) => spans,
@@ -217,7 +446,7 @@ impl Service for Extractor {
                 return Err(err).context("failed to look for attribute values with GLiNER");
             }
         };
-        Ok(attributes(transcript, class, spans))
+        Ok(attributes(transcript, class, language, spans))
     }
 }
 
@@ -261,6 +490,15 @@ impl Value {
         })
     }
 
+    /// An amount's minor units or a year, to compare for [`Pick`].
+    fn number(&self) -> Option<i64> {
+        match self {
+            Self::Amount { minor_units, .. } => Some(*minor_units),
+            Self::Year(year) => Some(i64::from(*year)),
+            Self::Date(_) | Self::Period { .. } | Self::Text(_) => None,
+        }
+    }
+
     /// The attributes this value is stored as under `name`: a period as its
     /// `{name}_start` and `{name}_end` dates.
     fn into_attributes(self, name: &str) -> Vec<(String, Attribute)> {
@@ -286,44 +524,97 @@ impl Value {
     }
 }
 
-/// The best span for each of `class`'s targets GLiNER found in `text`, as
-/// attributes. Spans that don't parse as their target's kind are dropped
-/// first; then, best first, a span overlapping one already taken (a
-/// decoy's included) is dropped (GLiNER's flat decoding), so one piece of
-/// text is never two attributes. A span outside `text`, or not on its
-/// character boundaries, is ignored. An amount written without a currency
-/// is in the one `text` writes the most (see [`document_currency`]).
-fn attributes(text: &str, class: &Class, mut spans: Vec<Span>) -> BTreeMap<String, Attribute> {
+/// The value GLiNER found in `text` for each of `class`'s targets, as
+/// attributes. Spans scoring under their label's threshold in `language`
+/// are dropped, then, best first, a span overlapping one already taken (a
+/// decoy's included) is (GLiNER's flat decoding), so one piece of text is
+/// never two attributes; so is a span that doesn't read as its target's
+/// value (see [`Target::value`]), without taking its text. A target's
+/// value is its best span's, or for a [`Pick::Largest`] or
+/// [`Pick::Smallest`] one, the largest or smallest of its spans still free
+/// then. A span outside `text`, or not on its character boundaries, is
+/// ignored. An amount written without a currency is in the one `text`
+/// writes the most (see [`document_currency`]).
+fn attributes(
+    text: &str,
+    class: &Class,
+    language: Language,
+    mut spans: Vec<Span>,
+) -> BTreeMap<String, Attribute> {
     // Stable: equal scores keep GLiNER's order.
     spans.sort_by(|a, b| b.score.total_cmp(&a.score));
-    let decoys = DECOYS.len() + class.decoys.len();
+    let asked: Vec<&Asked> = class.asked().collect();
     let currency = document_currency(text);
+    let raw = |span: &Span| -> Option<String> {
+        let raw = text.get(span.bytes.clone())?;
+        Some(raw.split_whitespace().collect::<Vec<_>>().join(" "))
+    };
+    let number = |target: &Target, span: &Span| target.value(&raw(span)?, currency)?.number();
+    let overlaps = |taken: &[Range<usize>], bytes: &Range<usize>| {
+        taken
+            .iter()
+            .any(|t| bytes.start < t.end && t.start < bytes.end)
+    };
 
     let mut taken: Vec<Range<usize>> = Vec::new();
     let mut found: HashSet<&str> = HashSet::new();
     let mut attributes = BTreeMap::new();
-    for span in spans {
-        let bytes = span.bytes;
-        if taken
-            .iter()
-            .any(|t| bytes.start < t.end && t.start < bytes.end)
-        {
+    for best in &spans {
+        let Some(threshold) = asked
+            .get(best.label)
+            .map(|asked| asked.tuning(language).threshold)
+        else {
+            continue;
+        };
+        if best.score < threshold {
             continue;
         }
-        let Some(raw) = text.get(bytes.clone()) else {
-            continue;
-        };
-        let Some(target) = class.targets.get(span.label) else {
-            if span.label < class.targets.len() + decoys {
-                taken.push(bytes);
+        let target = class.targets.get(best.label);
+        let mut span = best;
+        if let Some(target) = target.filter(|target| {
+            target.pick != Pick::Best
+                && !found.contains(target.name)
+                && number(target, best).is_some()
+        }) {
+            // The first of equal values (the best-scored) wins.
+            let mut picked: Option<(&Span, i64)> = None;
+            for other in spans.iter().filter(|other| {
+                other.label == best.label
+                    && other.score >= threshold
+                    && !overlaps(&taken, &other.bytes)
+            }) {
+                let Some(n) = number(target, other) else {
+                    continue;
+                };
+                let better = picked.is_none_or(|(_, p)| match target.pick {
+                    Pick::Largest => n > p,
+                    Pick::Smallest => n < p,
+                    Pick::Best => false,
+                });
+                if better {
+                    picked = Some((other, n));
+                }
             }
+            if let Some((other, _)) = picked {
+                span = other;
+            }
+        }
+
+        if overlaps(&taken, &span.bytes) {
+            continue;
+        }
+        let Some(raw) = raw(span) else {
             continue;
         };
-        let raw = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-        let Some(value) = Value::parse(target.kind, &raw, currency) else {
+        let Some(target) = target else {
+            // A decoy's.
+            taken.push(span.bytes.clone());
             continue;
         };
-        taken.push(bytes);
+        let Some(value) = target.value(&raw, currency) else {
+            continue;
+        };
+        taken.push(span.bytes.clone());
         if found.insert(target.name) {
             attributes.extend(value.into_attributes(target.name));
         }
@@ -770,6 +1061,10 @@ mod tests {
             .collect()
     }
 
+    fn names(labels: &[Label]) -> Vec<&str> {
+        labels.iter().map(|label| label.name.as_str()).collect()
+    }
+
     #[tokio::test]
     async fn extract_looks_for_the_types_labels_then_the_decoys() {
         let mut spans = MockSpanFinder::new();
@@ -777,17 +1072,19 @@ mod tests {
             .expect_spans()
             .withf(|text, labels, threshold, max_words| {
                 text == "Bulletin de paie"
-                    && labels[..5]
+                    && names(&labels[..5])
                         == [
-                            "employeur",
-                            "période de paie",
-                            "salaire brut total",
-                            "net à payer",
-                            "capital social",
+                            "employer company name",
+                            "pay period",
+                            "gross salary",
+                            "net pay",
+                            "share capital",
                         ]
-                    && labels.last().map(String::as_str) == Some("salaire de base")
-                    && labels.len() == 4 + DECOYS.len() + 1
-                    && *threshold == THRESHOLD
+                    && labels.last().map(|label| label.name.as_str())
+                        == Some("year-to-date total")
+                    && labels.len() == 4 + DECOYS.len() + PAYSLIP.decoys.len()
+                    // The pay period's: the lowest.
+                    && *threshold == 0.1
                     && *max_words == MAX_WORDS
             })
             .times(1)
@@ -795,7 +1092,11 @@ mod tests {
         let extractor = Extractor::new(Arc::new(spans));
 
         let found = extractor
-            .extract("Bulletin de paie", Some(DocumentType::Payslip))
+            .extract(
+                "Bulletin de paie",
+                Some(DocumentType::Payslip),
+                Some("fr".to_string()),
+            )
             .await
             .unwrap();
 
@@ -808,13 +1109,97 @@ mod tests {
             let mut spans = MockSpanFinder::new();
             spans
                 .expect_spans()
-                .withf(|_, labels, _, _| labels[..3] == ["organisme", "date", "montant"])
+                .withf(|_, labels, _, _| {
+                    names(&labels[..3]) == ["issuing organization", "document date", "amount"]
+                })
                 .times(1)
                 .returning(|_, _, _, _| Ok(Vec::new()));
             let extractor = Extractor::new(Arc::new(spans));
 
-            extractor.extract("Courrier", r#type).await.unwrap();
+            extractor.extract("Courrier", r#type, None).await.unwrap();
         }
+    }
+
+    /// The descriptions `extract` sends for an invoice in `language`, by
+    /// label.
+    async fn invoice_descriptions(language: Option<&'static str>) -> Vec<(String, String)> {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let mut spans = MockSpanFinder::new();
+        let capture = sent.clone();
+        spans
+            .expect_spans()
+            .times(1)
+            .returning(move |_, labels, _, _| {
+                *capture.lock().unwrap() = labels;
+                Ok(Vec::new())
+            });
+        let extractor = Extractor::new(Arc::new(spans));
+
+        extractor
+            .extract(
+                "Facture",
+                Some(DocumentType::Invoice),
+                language.map(str::to_string),
+            )
+            .await
+            .unwrap();
+
+        let sent = sent.lock().unwrap();
+        sent.iter()
+            .filter_map(|label| Some((label.name.clone(), label.description.clone()?)))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn extract_describes_labels_as_tuned_for_the_documents_language() {
+        assert!(invoice_descriptions(Some("fr")).await.is_empty());
+
+        for language in [Some("en"), Some("de"), None] {
+            let described = invoice_descriptions(language).await;
+
+            let labels: Vec<&str> = described.iter().map(|(label, _)| label.as_str()).collect();
+            assert_eq!(
+                labels,
+                [
+                    "supplier",
+                    "invoice number",
+                    "invoice date",
+                    "total amount including tax",
+                    "customer",
+                    "insurer",
+                    "late payment fee"
+                ],
+                "{language:?}"
+            );
+            assert_eq!(described[0].1, "the seller, not the customer");
+        }
+    }
+
+    #[tokio::test]
+    async fn extract_keeps_spans_above_their_labels_threshold_in_the_documents_language() {
+        let text = "Avis d'impôt 2025 sur les revenus 2024";
+        // The income year needs 0.3 in French documents, 0.95 in others.
+        let returned = vec![span(text, "revenus 2024", 0, 0.7)];
+        let mut spans = MockSpanFinder::new();
+        spans
+            .expect_spans()
+            .times(3)
+            .returning(move |_, _, _, _| Ok(returned.clone()));
+        let extractor = Extractor::new(Arc::new(spans));
+        let extract = |language: Option<&str>| {
+            extractor.extract(
+                text,
+                Some(DocumentType::TaxNotice),
+                language.map(str::to_string),
+            )
+        };
+
+        assert_eq!(
+            extract(Some("fr")).await.unwrap(),
+            found(&[("tax_year", Attribute::Integer(2024))])
+        );
+        assert!(extract(Some("en")).await.unwrap().is_empty());
+        assert!(extract(None).await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -825,7 +1210,7 @@ mod tests {
             span(text, "1 950,40 €", 3, 0.9),
             span(text, "Atelier  Exemple", 0, 0.8),
             span(text, "1/01/2026 au 31/01/2026", 1, 0.7),
-            span(text, "2 500,00 €", 2, 0.6),
+            span(text, "2 500,00 €", 2, 0.66),
             // Worse than the net pay found first.
             span(text, "2 500,00", 3, 0.5),
         ];
@@ -837,7 +1222,7 @@ mod tests {
         let extractor = Extractor::new(Arc::new(spans));
 
         let found = extractor
-            .extract(text, Some(DocumentType::Payslip))
+            .extract(text, Some(DocumentType::Payslip), Some("fr".to_string()))
             .await
             .unwrap();
 
@@ -853,27 +1238,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn extract_reads_years_as_integers() {
-        let text = "Avis d'impôt 2025 sur les revenus 2024";
-        let returned = vec![span(text, "revenus 2024", 0, 0.7)];
-        let mut spans = MockSpanFinder::new();
-        spans
-            .expect_spans()
-            .returning(move |_, _, _, _| Ok(returned.clone()));
-        let extractor = Extractor::new(Arc::new(spans));
-
-        let found = extractor
-            .extract(text, Some(DocumentType::TaxNotice))
-            .await
-            .unwrap();
-
-        assert_eq!(
-            found,
-            self::found(&[("tax_year", Attribute::Integer(2024))])
-        );
-    }
-
     #[tokio::test(start_paused = true)]
     async fn extract_fails_then_finds_nothing_for_a_while_after_the_model_fails() {
         let mut spans = MockSpanFinder::new();
@@ -882,7 +1246,7 @@ mod tests {
             .times(2)
             .returning(|_, _, _, _| Err(ErrorKind::ModelDownloadStatus(503).into()));
         let extractor = Extractor::new(Arc::new(spans));
-        let extract = || extractor.extract("Facture", Some(DocumentType::Invoice));
+        let extract = || extractor.extract("Facture", Some(DocumentType::Invoice), None);
 
         let err = extract().await.unwrap_err();
         assert!(err.has_context());
@@ -892,6 +1256,34 @@ mod tests {
 
         tokio::time::advance(std::time::Duration::from_secs(1)).await;
         extract().await.unwrap_err();
+    }
+
+    #[test]
+    fn languages_other_than_french_are_tuned_as_english() {
+        assert_eq!(Language::of(Some("fr")), Language::French);
+        for language in [Some("en"), Some("es"), Some("FR"), None] {
+            assert_eq!(Language::of(language), Language::English, "{language:?}");
+        }
+    }
+
+    #[test]
+    fn every_label_is_asked_for_once_per_class() {
+        for class in [
+            &INVOICE,
+            &PAYSLIP,
+            &TAX_NOTICE,
+            &STATEMENT,
+            &HEALTH_REIMBURSEMENT,
+            &DONATION,
+            &GENERIC,
+        ] {
+            let mut labels: Vec<&str> = class.asked().map(|asked| asked.label).collect();
+            let count = labels.len();
+            labels.sort_unstable();
+            labels.dedup();
+
+            assert_eq!(labels.len(), count, "{class:?}");
+        }
     }
 
     #[test]
@@ -905,9 +1297,29 @@ mod tests {
         ];
 
         assert_eq!(
-            attributes(text, &INVOICE, spans),
+            attributes(text, &INVOICE, Language::French, spans),
             found(&[("total_amount", euros(18_000))])
         );
+    }
+
+    #[test]
+    fn attributes_never_let_a_decoy_under_its_threshold_take_a_span() {
+        let text = "Cumul annuel 25 000,00 € - Net à payer 1 950,40 €";
+        let year_to_date = PAYSLIP.targets.len() + DECOYS.len() + PAYSLIP.decoys.len() - 1;
+        assert_eq!(PAYSLIP.decoys.last().unwrap().label, "year-to-date total");
+        // Net pay needs 0.45, the decoy 0.5: the decoy comes first.
+        let spans = |decoy_score| {
+            vec![
+                span(text, "Cumul annuel 25 000,00 €", year_to_date, decoy_score),
+                span(text, "25 000,00 €", 3, 0.46),
+            ]
+        };
+
+        assert_eq!(
+            attributes(text, &PAYSLIP, Language::French, spans(0.49)),
+            found(&[("net_pay", euros(2_500_000))])
+        );
+        assert!(attributes(text, &PAYSLIP, Language::French, spans(0.5)).is_empty());
     }
 
     #[test]
@@ -920,7 +1332,7 @@ mod tests {
         ];
 
         assert_eq!(
-            attributes(text, &INVOICE, spans),
+            attributes(text, &INVOICE, Language::French, spans),
             found(&[("total_amount", euros(18_000))])
         );
     }
@@ -935,22 +1347,108 @@ mod tests {
         ];
 
         assert_eq!(
-            attributes(text, &INVOICE, spans),
+            attributes(text, &INVOICE, Language::French, spans),
             found(&[("issued_on", date("2024-03-14"))])
         );
     }
 
     #[test]
     fn attributes_read_spans_best_first_whatever_their_order() {
-        let text = "Total : 150,00 € puis 180,00 €";
+        let text = "Net : 150,00 € puis 180,00 €";
         let spans = vec![
-            span(text, "150,00 €", 3, 0.4),
-            span(text, "180,00 €", 3, 0.9),
+            span(text, "180,00 €", 3, 0.5),
+            span(text, "150,00 €", 3, 0.9),
         ];
 
         assert_eq!(
-            attributes(text, &INVOICE, spans),
+            attributes(text, &PAYSLIP, Language::French, spans),
+            found(&[("net_pay", euros(15_000))])
+        );
+    }
+
+    #[test]
+    fn attributes_take_an_invoices_largest_total_above_its_threshold_still_free() {
+        let text = "Total HT 150,00 € TVA 30,00 € Total TTC 180,00 € Acompte 900,00 €";
+        let customer = INVOICE.targets.len() + DECOYS.len();
+        let spans = vec![
+            span(text, "150,00 €", 3, 0.9),
+            span(text, "Acompte 900,00 €", customer, 0.8),
+            span(text, "900,00 €", 3, 0.7),
+            span(text, "30,00 €", 3, 0.65),
+            span(text, "180,00 €", 3, 0.61),
+            // Under the total's threshold in French documents (0.6).
+            span(
+                text,
+                "Total HT 150,00 € TVA 30,00 € Total TTC 180,00 € Acompte",
+                3,
+                0.59,
+            ),
+        ];
+
+        // When the best span comes, the deposit isn't taken yet.
+        assert_eq!(
+            attributes(text, &INVOICE, Language::French, spans.clone()),
+            found(&[("total_amount", euros(90_000))])
+        );
+        let mut spans = spans;
+        spans[1].score = 0.95;
+        assert_eq!(
+            attributes(text, &INVOICE, Language::French, spans),
             found(&[("total_amount", euros(18_000))])
+        );
+    }
+
+    #[test]
+    fn attributes_take_a_tax_notices_smallest_income_year() {
+        let text = "Avis d'impôt 2025 sur les revenus 2024";
+        let spans = vec![
+            span(text, "2025", 0, 0.9),
+            span(text, "revenus 2024", 0, 0.5),
+            span(text, "Avis", 0, 0.4),
+        ];
+
+        assert_eq!(
+            attributes(text, &TAX_NOTICE, Language::French, spans),
+            found(&[("tax_year", Attribute::Integer(2024))])
+        );
+    }
+
+    #[test]
+    fn attributes_skip_a_text_span_only_captioning_its_value() {
+        let text = "EMPLOYER COMPANY NAME: Atelier Exemple";
+        let spans = vec![
+            span(text, "EMPLOYER COMPANY NAME", 0, 0.95),
+            span(text, "EMPLOYER", 0, 0.9),
+            span(text, "Atelier Exemple", 0, 0.8),
+        ];
+
+        assert_eq!(
+            attributes(text, &PAYSLIP, Language::French, spans),
+            found(&[("employer", Attribute::String("Atelier Exemple".to_string()))])
+        );
+    }
+
+    #[test]
+    fn attributes_never_extract_a_label_tuned_out_in_the_documents_language() {
+        let text = "Courrier du 14 mars 2024 : 12,00 €";
+        let spans = vec![
+            // The generic amount is never extracted, the document date
+            // only in French documents.
+            span(text, "12,00 €", 2, 1.0),
+            span(text, "14 mars 2024", 1, 0.99),
+            span(text, "Courrier du 14 mars 2024", 0, 0.98),
+        ];
+
+        assert_eq!(
+            attributes(text, &GENERIC, Language::French, spans.clone()),
+            found(&[("document_date", date("2024-03-14"))])
+        );
+        assert_eq!(
+            attributes(text, &GENERIC, Language::English, spans),
+            found(&[(
+                "issuer",
+                Attribute::String("Courrier du 14 mars 2024".to_string())
+            )])
         );
     }
 
@@ -974,11 +1472,11 @@ mod tests {
                 bytes: 0..text.len(),
                 score: 0.7,
             },
-            span(text, "12,00 €", 3, 0.6),
+            span(text, "12,00 €", 3, 0.65),
         ];
 
         assert_eq!(
-            attributes(text, &INVOICE, spans),
+            attributes(text, &INVOICE, Language::French, spans),
             found(&[("total_amount", euros(1_200))])
         );
     }
@@ -1162,7 +1660,7 @@ mod tests {
         };
 
         assert_eq!(
-            attributes(text, &PAYSLIP, spans),
+            attributes(text, &PAYSLIP, Language::English, spans),
             found(&[("gross_pay", usd(245_000)), ("net_pay", usd(191_235))])
         );
     }
@@ -1253,11 +1751,11 @@ mod tests {
         Salaire brut total 2 450,00\n\
         Net à payer avant impôt sur le revenu 1 912,35 €";
 
-    /// Downloads GLiNER-X small and extracts the attributes of a synthetic
-    /// payslip, printing what it found for tuning.
+    /// Downloads GLiNER2.5 multi and extracts the attributes of a synthetic
+    /// French payslip, printing what it found for tuning.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "downloads a 173 MB model from Hugging Face"]
-    async fn gliner_x_small_extracts_the_attributes_of_a_payslip() {
+    #[ignore = "downloads a 1.1 GB model from Hugging Face"]
+    async fn gliner2_5_extracts_the_attributes_of_a_payslip() {
         let (_temp, models) = real_models();
         let extractor = Extractor::new(Arc::new(OnnxGliner::new(
             models,
@@ -1265,7 +1763,11 @@ mod tests {
         )));
 
         let found = extractor
-            .extract(PAYSLIP_TEXT, Some(DocumentType::Payslip))
+            .extract(
+                PAYSLIP_TEXT,
+                Some(DocumentType::Payslip),
+                Some("fr".to_string()),
+            )
             .await
             .unwrap();
 
