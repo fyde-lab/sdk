@@ -18,7 +18,7 @@ cargo clippy --workspace --all-targets -- -D warnings  # CI: this + cargo fmt --
 xvfb-run -a cargo test -p fyde-browser-wry -- --ignored  # the real wry webview (needs a display)
 FYDE_PROTO_DIR=../server/protos cargo build  # without buf / network
 RUSTFLAGS="--cfg tokio_unstable" cargo build --features tokio-console  # tokio-console on 127.0.0.1:6669
-FYDE_TEST_MODELS_DIR=/some/dir cargo test -- --ignored multilingual_e5  # real-model tests (also: gliner_x_small, pp_ocrv5)
+FYDE_TEST_MODELS_DIR=/some/dir cargo test -- --ignored multilingual_e5  # real-model tests (also: gliner2_5, pp_ocrv5)
 ```
 
 - Dev shell: `shell.nix` via direnv. Rust **1.98.1**, pinned by `rust-toolchain.toml` (keep
@@ -110,9 +110,11 @@ encrypts/decrypts, storage adapters (`storage_sqlite.rs`, `SqliteClient`) only r
 - `users`' `FydeCipherSuite` must match `../server`'s.
 - `scrapers`: a new `ProgressStep` needs wording in every language plus a variant in the
   bindings. `host/helpers.lua`'s names and behaviour are relied on by `../scripts`.
-- `documents::gliner`: keep the model's details exactly as they are (special token ids, widths,
-  windows, `split_words`). `documents::extraction`: keep `doc-ai-poc`'s labels, decoys,
-  threshold, word limit and parsers unless they're re-tuned.
+- `documents::gliner`: keep GLiNER2's input format exactly as `../attributes/pocs/gliner2` has it
+  (prompt pieces, special tokens, lowercased words, the final period, 384/64-word windows,
+  `split_words`). `documents::extraction`: its labels, decoys, descriptions, per-language
+  thresholds and pick rules are that POC's tuned configs (`best_fr_statements.json` for French
+  documents, `best_en.json` for the others): change them only by re-tuning them there.
 
 ## Testing rules
 
@@ -167,7 +169,8 @@ methods, used behind `Arc<dyn Service>`), `models.rs`, `service.rs` and adapters
   layer via `hayro`, OCR via `oar-ocr` for scanned pages; OCR never fails an upload),
   `language.rs` (the transcript's language as ISO 639-1, via `whatlang`, set once at upload in
   `Metadata::language`), `classification/` (zero-shot type + content-based folder guess), `extraction/` (attribute
-  values by `DocumentType`, found by GLiNER; never fails an upload; amounts in the currency
+  values by `DocumentType`, found by GLiNER2.5 multi from English labels whatever the language,
+  thresholds and descriptions picked by `Metadata::language`: French, else English; never fails an upload; amounts in the currency
   they're written in, by ISO 4217 code or an English or French symbol or name from
   `currency.rs`, else the one the document writes most, else EUR), `embedder.rs`, `gliner.rs`
   (the model is held via `ModelHold`, then unloaded after `attribute_model_idle_timeout`),

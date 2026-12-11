@@ -404,7 +404,11 @@ impl<S: Storage> DocumentsClient<S> {
     async fn extract_attributes(&self, metadata: &Metadata) -> BTreeMap<String, Attribute> {
         let found = match self
             .extractor
-            .extract(&metadata.transcript, metadata.r#type)
+            .extract(
+                &metadata.transcript,
+                metadata.r#type,
+                metadata.language.clone(),
+            )
             .await
         {
             Ok(found) => found,
@@ -2157,7 +2161,7 @@ mod tests {
         let mut extractor = MockExtractionService::new();
         extractor
             .expect_extract()
-            .returning(|_, _| Ok(BTreeMap::new()));
+            .returning(|_, _, _| Ok(BTreeMap::new()));
         Arc::new(extractor)
     }
 
@@ -2464,7 +2468,7 @@ mod tests {
         extractor
             .expect_extract()
             .times(times)
-            .returning(|_, _| Ok(BTreeMap::new()));
+            .returning(|_, _, _| Ok(BTreeMap::new()));
         Arc::new(extractor)
     }
 
@@ -6864,11 +6868,11 @@ mod tests {
         let mut extractor = MockExtractionService::new();
         extractor
             .expect_extract()
-            .withf(|transcript, r#type| {
+            .withf(|transcript, r#type, _| {
                 transcript.contains("Net a payer") && *r#type == Some(DocumentType::Payslip)
             })
             .times(1)
-            .returning(move |_, _| Ok(read.clone()));
+            .returning(move |_, _, _| Ok(read.clone()));
         let mut attributes = attributes_checking_no_attribute();
         attributes
             .expect_retain_valid()
@@ -6895,13 +6899,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn upload_reads_the_attributes_as_tuned_for_the_documents_language() {
+        let mut extractor = MockExtractionService::new();
+        extractor
+            .expect_extract()
+            .withf(|_, _, language| language.as_deref() == Some("fr"))
+            .times(1)
+            .returning(|_, _, _| Ok(BTreeMap::new()));
+        let changelog = Arc::new(RecordingChangelog::default());
+        let client = client_extracting_with(
+            changelog.clone(),
+            Some(DocumentType::Invoice),
+            extractor,
+            attributes_checking_no_attribute(),
+        );
+
+        client
+            .upload(UploadRequest::from_raw(
+                "a.pdf",
+                pdf_of_lines(&[
+                    "Nous vous remercions de votre commande.",
+                    "Le montant total de cette facture est a regler",
+                    "avant la fin du mois par virement bancaire.",
+                ]),
+            ))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            published_metadata(&changelog).language.as_deref(),
+            Some("fr")
+        );
+    }
+
+    #[tokio::test]
     async fn upload_reads_the_attributes_of_a_document_it_couldn_t_type() {
         let mut extractor = MockExtractionService::new();
         extractor
             .expect_extract()
-            .withf(|_, r#type| r#type.is_none())
+            .withf(|_, r#type, _| r#type.is_none())
             .times(1)
-            .returning(|_, _| Ok(net_pay()));
+            .returning(|_, _, _| Ok(net_pay()));
         let mut attributes = attributes_checking_no_attribute();
         attributes.expect_retain_valid().times(1).returning(Ok);
         let changelog = Arc::new(RecordingChangelog::default());
@@ -6938,7 +6976,7 @@ mod tests {
         let mut extractor = MockExtractionService::new();
         extractor
             .expect_extract()
-            .returning(|_, _| Ok(BTreeMap::new()));
+            .returning(|_, _, _| Ok(BTreeMap::new()));
         let mut attributes = MockAttributesService::new();
         attributes.expect_check().returning(|_| Ok(()));
         attributes.expect_retain_valid().returning(Ok);
@@ -7012,7 +7050,7 @@ mod tests {
         extractor
             .expect_extract()
             .times(1)
-            .returning(|_, _| Err(ErrorKind::ModelDownloadStatus(503).into()));
+            .returning(|_, _, _| Err(ErrorKind::ModelDownloadStatus(503).into()));
         let changelog = Arc::new(RecordingChangelog::default());
         let client = client_extracting_with(
             changelog.clone(),
@@ -7037,7 +7075,7 @@ mod tests {
         extractor
             .expect_extract()
             .times(1)
-            .returning(|_, _| Ok(net_pay()));
+            .returning(|_, _, _| Ok(net_pay()));
         let mut attributes = attributes_checking_no_attribute();
         attributes
             .expect_retain_valid()
@@ -7065,7 +7103,7 @@ mod tests {
         extractor
             .expect_extract()
             .times(1)
-            .returning(|_, _| Ok(BTreeMap::new()));
+            .returning(|_, _, _| Ok(BTreeMap::new()));
         let changelog = Arc::new(RecordingChangelog::default());
         // No `expect_retain_valid()`: never asked.
         let client = client_extracting_with(

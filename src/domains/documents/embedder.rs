@@ -663,7 +663,7 @@ mod tests {
         let mut extractor = MockExtractor::new();
         extractor
             .expect_extract()
-            .returning(|_, _| Ok(std::collections::BTreeMap::new()));
+            .returning(|_, _, _| Ok(std::collections::BTreeMap::new()));
         Arc::new(extractor)
     }
 

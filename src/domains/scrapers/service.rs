@@ -1279,7 +1279,7 @@ mod tests {
         async fn spans(
             &self,
             _text: String,
-            _labels: Vec<String>,
+            _labels: Vec<crate::domains::documents::AttributeLabel>,
             _threshold: f32,
             _max_words: usize,
         ) -> Result<Vec<crate::domains::documents::Span>> {

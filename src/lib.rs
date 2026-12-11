@@ -142,8 +142,8 @@ pub struct ClientConfig {
     /// [`ErrorCode::InvalidModelsDirectory`] there. Fit for a cache
     /// directory, and shareable by several clients.
     pub models_dir: std::path::PathBuf,
-    /// How long the on-device model reading documents' attributes (GLiNER,
-    /// about 190 MB in memory) stays loaded unused before it's unloaded:
+    /// How long the on-device model reading documents' attributes
+    /// (GLiNER2.5, about 1.1 GB in memory) stays loaded unused before it's unloaded:
     /// with no scraper run going on and no upload reading attributes. Each
     /// scraper run loads it while setting up (see
     /// [`ProgressStep::SettingUp`]) and keeps it until it ends, and an

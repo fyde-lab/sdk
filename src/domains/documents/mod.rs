@@ -479,7 +479,7 @@ pub(crate) fn init_span_finder(
 }
 
 #[cfg(test)]
-pub(crate) use gliner::{MockSpanFinder as MockAttributeModel, Span};
+pub(crate) use gliner::{Label as AttributeLabel, MockSpanFinder as MockAttributeModel, Span};
 /// The model the documents [`Service`] reads uploads' attributes with (see
 /// [`init_span_finder`]), which a scraper run loads, and holds, while it
 /// sets up.
