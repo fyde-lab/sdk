@@ -62,7 +62,8 @@ allow = [
 confidence-threshold = 0.9
 
 [licenses.private]
-# This workspace's own crates (`publish = false`) carry no license.
+# This workspace's own crates (`publish = false`, AGPL-3.0-or-later) aren't
+# checked: the allow list is for dependencies.
 ignore = true
 
 [bans]

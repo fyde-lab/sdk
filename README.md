@@ -55,3 +55,9 @@ The end-to-end suites, which drive a real `Client` against a real server, live i
 ## Further reading
 
 `CLAUDE.md` describes the architecture domain by domain, along with the conventions for layering, testing and errors.
+
+## License
+
+`fyde-sdk` is free software: you can redistribute it and/or modify it under the terms of the
+[GNU Affero General Public License](LICENSE) as published by the Free Software Foundation, either
+version 3 of the License, or (at your option) any later version.
