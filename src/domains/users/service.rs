@@ -456,13 +456,13 @@ impl UsersClient {
     }
 }
 
-/// Reads what the server's refusal to delete an account means: a wrong
-/// password (`PERMISSION_DENIED`) or an administrator account
+/// Reads what the server's refusal to delete a user means: a wrong
+/// password (`PERMISSION_DENIED`) or an administrator
 /// (`FAILED_PRECONDITION`). Anything else passes through.
 fn deletion_refusal(err: Error) -> Error {
     match err.code() {
         ErrorCode::PermissionDenied => ErrorKind::InvalidCredentials.into(),
-        ErrorCode::FailedPrecondition => ErrorKind::AccountDeletionRefused.into(),
+        ErrorCode::FailedPrecondition => ErrorKind::UserDeletionRefused.into(),
         _ => err,
     }
 }
@@ -643,7 +643,7 @@ impl Service for UsersClient {
         self.clear_local_state().await
     }
 
-    async fn delete_account(&self, password: &str) -> Result<()> {
+    async fn delete_user(&self, password: &str) -> Result<()> {
         if !self
             .sessions
             .is_connected()
@@ -659,10 +659,10 @@ impl Service for UsersClient {
             .context("failed to start OPAQUE login")?;
         let (deletion_id, opaque_response) = self
             .grpc
-            .start_delete_account(&opaque_request)
+            .start_delete_user(&opaque_request)
             .await
             .map_err(deletion_refusal)
-            .context("failed to start deleting the account")?;
+            .context("failed to start deleting the user")?;
 
         let opaque_upload = match self
             .finish_login(login_state, password, opaque_response)
@@ -677,7 +677,7 @@ impl Service for UsersClient {
                 // close its pending exchange with a decoy (refused) rather
                 // than leave it until it expires.
                 let decoy = abandoned_login_finalization();
-                let finish = self.grpc.finish_delete_account(&deletion_id, &decoy);
+                let finish = self.grpc.finish_delete_user(&deletion_id, &decoy);
                 if tokio::time::timeout(ABANDON_LOGIN_TIMEOUT, finish)
                     .await
                     .is_ok_and(|outcome| outcome.is_ok())
@@ -691,17 +691,17 @@ impl Service for UsersClient {
         };
 
         self.grpc
-            .finish_delete_account(&deletion_id, &opaque_upload)
+            .finish_delete_user(&deletion_id, &opaque_upload)
             .await
             .map_err(deletion_refusal)
-            .context("failed to delete the account")?;
+            .context("failed to delete the user")?;
 
         // Deleted on the server: this device's copy goes the way logout's
         // does.
         self.documents.stop_sync();
         self.clear_local_state()
             .await
-            .context("failed to clear the deleted account's local state")
+            .context("failed to clear the deleted user's local state")
     }
 
     async fn change_password(&self, old_password: &str, new_password: &str) -> Result<()> {
@@ -2879,7 +2879,7 @@ mod tests {
         opaque
     }
 
-    /// An OPAQUE client for one `delete_account`, whose local finish
+    /// An OPAQUE client for one `delete_user`, whose local finish
     /// answers `password_ok`.
     fn opaque_for_deletion(password_ok: bool) -> MockOpaqueClient {
         let mut opaque = MockOpaqueClient::new();
@@ -2905,13 +2905,13 @@ mod tests {
     }
 
     fn expect_deletion_started(grpc: &mut MockFydeClient) {
-        grpc.expect_start_delete_account()
+        grpc.expect_start_delete_user()
             .withf(|request| request == b"the-request")
             .times(1)
             .returning(|_| Ok(("a-deletion".to_string(), b"the-response".to_vec())));
     }
 
-    /// A client for `delete_account` whose local state expects to be wiped
+    /// A client for `delete_user` whose local state expects to be wiped
     /// (`wiped`) or left alone.
     fn deletion_client(
         grpc: MockFydeClient,
@@ -2947,16 +2947,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_account_proves_the_password_then_wipes_this_device() {
+    async fn delete_user_proves_the_password_then_wipes_this_device() {
         let mut grpc = MockFydeClient::new();
         expect_deletion_started(&mut grpc);
-        grpc.expect_finish_delete_account()
+        grpc.expect_finish_delete_user()
             .withf(|id, upload| id == "a-deletion" && upload == b"the-upload")
             .times(1)
             .returning(|_, _| Ok(()));
         let (client, documents) = deletion_client(grpc, opaque_for_deletion(true), true);
 
-        client.delete_account("the password").await.unwrap();
+        client.delete_user("the password").await.unwrap();
 
         assert!(
             documents
@@ -2966,18 +2966,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_account_with_a_wrong_password_closes_the_exchange_and_keeps_everything() {
+    async fn delete_user_with_a_wrong_password_closes_the_exchange_and_keeps_everything() {
         let mut grpc = MockFydeClient::new();
         expect_deletion_started(&mut grpc);
         // The decoy closing the server's pending exchange, never the real
         // upload: the password failed locally.
-        grpc.expect_finish_delete_account()
+        grpc.expect_finish_delete_user()
             .withf(|id, upload| id == "a-deletion" && upload != b"the-upload")
             .times(1)
             .returning(|_, _| Err(tonic::Status::permission_denied("invalid password").into()));
         let (client, documents) = deletion_client(grpc, opaque_for_deletion(false), false);
 
-        let err = client.delete_account("the password").await.unwrap_err();
+        let err = client.delete_user("the password").await.unwrap_err();
 
         assert_eq!(err.code(), ErrorCode::InvalidCredentials);
         assert!(
@@ -2988,21 +2988,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_account_reads_the_servers_permission_denied_as_a_wrong_password() {
+    async fn delete_user_reads_the_servers_permission_denied_as_a_wrong_password() {
         let mut grpc = MockFydeClient::new();
         expect_deletion_started(&mut grpc);
-        grpc.expect_finish_delete_account()
+        grpc.expect_finish_delete_user()
             .times(1)
             .returning(|_, _| Err(tonic::Status::permission_denied("invalid password").into()));
         let (client, _) = deletion_client(grpc, opaque_for_deletion(true), false);
 
-        let err = client.delete_account("the password").await.unwrap_err();
+        let err = client.delete_user("the password").await.unwrap_err();
 
         assert_eq!(err.code(), ErrorCode::InvalidCredentials);
     }
 
     #[tokio::test]
-    async fn delete_account_of_an_administrator_is_refused_before_any_password_is_checked() {
+    async fn delete_user_of_an_administrator_is_refused_before_any_password_is_checked() {
         let mut opaque = MockOpaqueClient::new();
         opaque
             .expect_start_login()
@@ -3010,18 +3010,18 @@ mod tests {
             .returning(|_| Ok((fake_login_state(), b"the-request".to_vec())));
         // No `expect_finish_login()`: the refusal comes first.
         let mut grpc = MockFydeClient::new();
-        grpc.expect_start_delete_account().times(1).returning(|_| {
-            Err(tonic::Status::failed_precondition("an admin account can't delete itself").into())
+        grpc.expect_start_delete_user().times(1).returning(|_| {
+            Err(tonic::Status::failed_precondition("an admin can't delete itself").into())
         });
         let (client, _) = deletion_client(grpc, opaque, false);
 
-        let err = client.delete_account("the password").await.unwrap_err();
+        let err = client.delete_user("the password").await.unwrap_err();
 
-        assert_eq!(err.code(), ErrorCode::AccountDeletionRefused);
+        assert_eq!(err.code(), ErrorCode::UserDeletionRefused);
     }
 
     #[tokio::test]
-    async fn delete_account_needs_a_session_on_this_device() {
+    async fn delete_user_needs_a_session_on_this_device() {
         // No expectations on the OPAQUE client or the server: nothing runs.
         let mut secrets = MockSecretsService::new();
         secrets
@@ -3035,7 +3035,7 @@ mod tests {
             secrets,
         );
 
-        let err = client.delete_account("the password").await.unwrap_err();
+        let err = client.delete_user("the password").await.unwrap_err();
 
         assert_eq!(err.code(), ErrorCode::NotSignedIn);
     }

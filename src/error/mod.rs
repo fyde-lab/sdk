@@ -146,9 +146,9 @@ macro_rules! for_each_error_code {
             /// The operation needs an open session on this device, and
             /// there is none: the user must sign in first.
             NotSignedIn = 3007,
-            /// This account can't be deleted from the app (an administrator
-            /// account): another administrator has to.
-            AccountDeletionRefused = 3008,
+            /// This user can't be deleted from the app (an administrator):
+            /// another administrator has to.
+            UserDeletionRefused = 3008,
             /// The document's file type isn't supported.
             UnsupportedDocumentExtension = 4001,
             /// A PDF document couldn't be read.
@@ -483,8 +483,8 @@ pub(crate) enum ErrorKind {
     InvalidMcpToolArguments(String),
     #[error("not signed in on this device")]
     NotSignedIn,
-    #[error("the server refused to delete this account")]
-    AccountDeletionRefused,
+    #[error("the server refused to delete this user")]
+    UserDeletionRefused,
 }
 
 impl ErrorKind {
@@ -542,7 +542,7 @@ impl ErrorKind {
             ErrorKind::InvalidRecoveryKey(_) => ErrorCode::InvalidRecoveryKey,
             ErrorKind::UsernameUnknown => ErrorCode::UsernameUnknown,
             ErrorKind::NotSignedIn => ErrorCode::NotSignedIn,
-            ErrorKind::AccountDeletionRefused => ErrorCode::AccountDeletionRefused,
+            ErrorKind::UserDeletionRefused => ErrorCode::UserDeletionRefused,
             ErrorKind::McpServerPortUnavailable { .. } => ErrorCode::McpServerPortUnavailable,
             ErrorKind::InvalidMcpToolArguments(_) => ErrorCode::InvalidMcpToolArguments,
             ErrorKind::SessionExpired(_) => ErrorCode::SessionExpired,
