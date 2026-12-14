@@ -19,14 +19,14 @@ mod proto {
     tonic::include_proto!("users.v1");
 }
 
-/// Generated bindings for `account_deletion/v1/account_deletion.proto`.
+/// Generated bindings for `user_deletion/v1/user_deletion.proto`.
 mod deletion_proto {
-    tonic::include_proto!("account_deletion.v1");
+    tonic::include_proto!("user_deletion.v1");
 }
 
 use deletion_proto::{
-    FinishDeleteAccountRequest, StartDeleteAccountRequest,
-    account_deletion_service_client::AccountDeletionServiceClient as GeneratedDeletionClient,
+    FinishDeleteUserRequest, StartDeleteUserRequest,
+    user_deletion_service_client::UserDeletionServiceClient as GeneratedDeletionClient,
 };
 
 use proto::{
@@ -237,17 +237,17 @@ pub(super) trait FydeClient: Send + Sync {
         device_name: &str,
     ) -> Result<(String, Uuid, Role)>;
 
-    /// First step of deleting the account behind the currently
+    /// First step of deleting the user behind the currently
     /// authenticated session: forwards a serialized OPAQUE
     /// `CredentialRequest` derived from its password, and returns the
     /// deletion's id and the server's serialized `CredentialResponse`.
-    async fn start_delete_account(&self, opaque_request: &[u8]) -> Result<(String, Vec<u8>)>;
+    async fn start_delete_user(&self, opaque_request: &[u8]) -> Result<(String, Vec<u8>)>;
 
     /// Second and final step: sends the serialized OPAQUE
     /// `CredentialFinalization` proving the password for `deletion_id`, and
-    /// the server deletes the account and everything it holds. The raw
+    /// the server deletes the user and everything it holds. The raw
     /// gRPC outcome: what a refusal means is `service.rs`'s call.
-    async fn finish_delete_account(&self, deletion_id: &str, opaque_upload: &[u8]) -> Result<()>;
+    async fn finish_delete_user(&self, deletion_id: &str, opaque_upload: &[u8]) -> Result<()>;
 }
 
 /// The production [`FydeClient`] implementation, backed by a tonic
@@ -288,7 +288,7 @@ impl GrpcClient {
         GeneratedUsersClient::new(self.channel.clone())
     }
 
-    /// Returns a generated `account_deletion.v1` client on the same
+    /// Returns a generated `user_deletion.v1` client on the same
     /// connection.
     fn deletion_client(&self) -> GeneratedDeletionClient<Channel> {
         GeneratedDeletionClient::new(self.channel.clone())
@@ -632,39 +632,39 @@ impl FydeClient for GrpcClient {
         Ok((response.session_token, session_id, to_role(response.role)))
     }
 
-    async fn start_delete_account(&self, opaque_request: &[u8]) -> Result<(String, Vec<u8>)> {
+    async fn start_delete_user(&self, opaque_request: &[u8]) -> Result<(String, Vec<u8>)> {
         let request = self
             .sessions
-            .authenticated_request(StartDeleteAccountRequest {
+            .authenticated_request(StartDeleteUserRequest {
                 opaque_request: opaque_request.to_vec(),
             })
             .await
-            .context("failed to authenticate the StartDeleteAccount request")?;
+            .context("failed to authenticate the StartDeleteUser request")?;
 
         let response = self
             .sessions
-            .check_response(self.deletion_client().start_delete_account(request).await)
+            .check_response(self.deletion_client().start_delete_user(request).await)
             .await
-            .context("failed to start deleting the account")?
+            .context("failed to start deleting the user")?
             .into_inner();
 
         Ok((response.deletion_id, response.opaque_response))
     }
 
-    async fn finish_delete_account(&self, deletion_id: &str, opaque_upload: &[u8]) -> Result<()> {
+    async fn finish_delete_user(&self, deletion_id: &str, opaque_upload: &[u8]) -> Result<()> {
         let request = self
             .sessions
-            .authenticated_request(FinishDeleteAccountRequest {
+            .authenticated_request(FinishDeleteUserRequest {
                 deletion_id: deletion_id.to_string(),
                 opaque_upload: opaque_upload.to_vec(),
             })
             .await
-            .context("failed to authenticate the FinishDeleteAccount request")?;
+            .context("failed to authenticate the FinishDeleteUser request")?;
 
         self.sessions
-            .check_response(self.deletion_client().finish_delete_account(request).await)
+            .check_response(self.deletion_client().finish_delete_user(request).await)
             .await
-            .context("failed to delete the account")?;
+            .context("failed to delete the user")?;
 
         Ok(())
     }
