@@ -72,7 +72,7 @@ pub trait Service: Send + Sync {
     /// [`ImportAccountStatus::Ready`] account's script is enabled and the
     /// account installed as a new installation. Returns one outcome per
     /// account, in order, going on past a failure: an account whose folder
-    /// couldn't be created, whose script couldn't be enabled (the plan's
+    /// couldn't be created, whose script couldn't be enabled (the user's
     /// limit reached) or whose install was refused is
     /// [`ImportOutcome::Failed`], the others are kept. Accounts
     /// [`ImportAccountStatus::MissingParameters`] get their folder only, for

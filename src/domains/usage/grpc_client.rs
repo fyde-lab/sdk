@@ -26,7 +26,7 @@ use proto::{GetUsageRequest, usage_service_client::UsageServiceClient as Generat
 #[cfg_attr(test, automock)]
 #[async_trait]
 pub(super) trait FydeClient: Send + Sync {
-    /// Fetches the authenticated account's plan, limits and usage.
+    /// Fetches the authenticated user's quotas and usage.
     async fn get_usage(&self) -> Result<Usage>;
 }
 
@@ -68,18 +68,17 @@ impl FydeClient for GrpcClient {
             .sessions
             .check_response(self.client().get_usage(request).await)
             .await
-            .context("failed to get account usage")?
+            .context("failed to get the user's usage")?
             .into_inner();
 
         let limits = response.limits.ok_or_else(|| {
-            ErrorKind::InvalidResponse("usage response is missing the plan limits".to_string())
+            ErrorKind::InvalidResponse("usage response is missing the limits".to_string())
         })?;
         let usage = response.usage.ok_or_else(|| {
-            ErrorKind::InvalidResponse("usage response is missing the account usage".to_string())
+            ErrorKind::InvalidResponse("usage response is missing the usage".to_string())
         })?;
 
         Ok(Usage {
-            plan_id: response.plan_id,
             max_scripts: limits.max_scripts,
             max_sessions: limits.max_sessions,
             max_size: limits.max_size,

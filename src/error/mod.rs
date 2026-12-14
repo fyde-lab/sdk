@@ -116,12 +116,12 @@ macro_rules! for_each_error_code {
             /// `FAILED_PRECONDITION`/`ABORTED`).
             FailedPrecondition = 2012,
             // 2013 (RateLimited) is retired: never reuse it. The server only
-            // answers `RESOURCE_EXHAUSTED` for a plan limit: see QuotaExceeded.
+            // answers `RESOURCE_EXHAUSTED` for a quota: see QuotaExceeded.
             /// The server doesn't support this operation (gRPC `UNIMPLEMENTED`).
             NotSupportedByServer = 2014,
             /// The server failed internally (gRPC `INTERNAL`/`UNKNOWN`/`DATA_LOSS`).
             ServerError = 2015,
-            /// The account's plan doesn't allow this: too many sources
+            /// The user's quotas don't allow this: too many sources
             /// enabled, storage full, ... (gRPC `RESOURCE_EXHAUSTED`).
             QuotaExceeded = 2016,
             /// Wrong username or password.
@@ -891,7 +891,7 @@ mod tests {
 
     #[test]
     fn resource_exhausted_is_a_quota_not_a_rate_limit() {
-        let err: Error = tonic::Status::resource_exhausted("plan full").into();
+        let err: Error = tonic::Status::resource_exhausted("quota full").into();
 
         assert_eq!(err.code(), ErrorCode::QuotaExceeded);
     }

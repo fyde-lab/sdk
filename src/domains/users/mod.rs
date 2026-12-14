@@ -105,7 +105,7 @@ impl std::str::FromStr for Role {
 pub enum LoginOutcome {
     /// A session was opened; carries its token.
     LoggedIn { session_token: String },
-    /// The account already has as many open sessions as its plan allows
+    /// The user already has as many open sessions as its quota allows
     /// (`max_sessions`), so none was opened — and nothing was persisted
     /// locally. `sessions` lists them, oldest first: call
     /// [`Service::login`] again with one's [`OpenSession::id`] as
@@ -344,13 +344,13 @@ pub trait Service: Send + Sync {
     /// Verifies `username`/`password` and opens a session for the device
     /// named `device_name`, returning its session token
     /// ([`LoginOutcome::LoggedIn`]), via a two-step OPAQUE login exchange
-    /// (`StartLogin`/`FinishLogin`). If the account's plan doesn't allow
-    /// another open session, opens none and returns
-    /// [`LoginOutcome::SessionLimitReached`] instead, listing the account's
+    /// (`StartLogin`/`FinishLogin`). If the user's session limit doesn't
+    /// allow another open session, opens none and returns
+    /// [`LoginOutcome::SessionLimitReached`] instead, listing the user's
     /// sessions so the user can pick one to close: calling this again with
     /// that session's id as `replace_session_id` closes it and opens the new
     /// one in its place, atomically server-side. A `replace_session_id` that
-    /// isn't one of the account's sessions fails with
+    /// isn't one of the user's sessions fails with
     /// [`crate::ErrorCode::NotFoundOnServer`]. An incorrect
     /// password is often detected locally, without a round trip to the
     /// server, and fails with [`crate::ErrorCode::InvalidCredentials`] in that
@@ -424,9 +424,7 @@ pub trait Service: Send + Sync {
     /// encrypted vault, sources' installations, recovery key, sessions)
     /// shortly after, in the background; this device is wiped exactly as
     /// [`Service::logout`] wipes it. Other devices find out at their next
-    /// call (their session is refused, so they wipe themselves too). Never
-    /// the account the user belongs to (its plan, ...): accounts are
-    /// managed outside of the SDK, by an administrator.
+    /// call (their session is refused, so they wipe themselves too).
     ///
     /// `password` is proven to the server, not only checked locally: an
     /// OPAQUE login exchange (`StartDeleteUser`/`FinishDeleteUser`)
@@ -493,8 +491,8 @@ pub trait Service: Send + Sync {
     /// enforce. Purely local and cheap enough to call on every keystroke.
     fn analyze_password(&self, password: &str) -> PasswordAnalysis;
 
-    /// Lists every session open on the signed-in account, across all of its
-    /// users, oldest first — the sessions its plan's `max_sessions` counts
+    /// Lists every session open on the signed-in user, across all of its
+    /// devices, oldest first — the sessions its `max_sessions` quota counts
     /// (see [`crate::Usage`]). The one this device is signed in with is
     /// flagged [`OpenSession::is_current`]. Never cached locally: other
     /// devices open and close sessions, so it needs the server.
@@ -504,7 +502,7 @@ pub trait Service: Send + Sync {
     /// lists, logging its device out: it finds out on its next
     /// authenticated call ([`crate::ErrorCode::SessionExpired`]). Fails with
     /// [`crate::ErrorCode::NotFoundOnServer`] if it isn't one of the
-    /// account's open sessions. Naming this device's own session closes it
+    /// user's open sessions. Naming this device's own session closes it
     /// server-side like any other, so the SDK logs out locally on the next
     /// authenticated call — prefer [`Service::logout`] for that, which
     /// clears local state right away.

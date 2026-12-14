@@ -117,7 +117,7 @@ pub(super) struct Compaction {
     pub(super) deletions_published: usize,
     /// Entries deleted on the server.
     pub(super) pruned: u64,
-    /// The size they released on the account.
+    /// The size they released from the user's stored size.
     pub(super) released_bytes: u64,
 }
 

@@ -975,7 +975,7 @@ mod tests {
         let mut scripts = MockScripts::new();
         scripts.expect_enable_script().returning(move |id| {
             if id == refused {
-                Err(ErrorKind::Grpc(tonic::Status::resource_exhausted("plan limit")).into())
+                Err(ErrorKind::Grpc(tonic::Status::resource_exhausted("quota reached")).into())
             } else {
                 Ok(())
             }
