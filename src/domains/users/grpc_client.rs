@@ -83,7 +83,7 @@ pub(super) enum FinishedLogin {
         encrypted_master_key: Vec<u8>,
         role: Role,
     },
-    /// The account is at its plan's session limit: no session was opened.
+    /// The user is at its session limit: no session was opened.
     SessionLimitReached {
         max_sessions: u32,
         sessions: Vec<OpenSession>,
@@ -153,8 +153,8 @@ pub(super) trait FydeClient: Send + Sync {
     /// Second and final step of logging in: sends the serialized OPAQUE
     /// `CredentialFinalization` for the exchange identified by `login_id`
     /// and opens a session for `device_name` — closing
-    /// `replace_session_id` in its place, if given — unless the account is
-    /// at its plan's session limit (see [`FinishedLogin`]).
+    /// `replace_session_id` in its place, if given — unless the user is
+    /// at its session limit (see [`FinishedLogin`]).
     async fn finish_login<'a>(
         &self,
         login_id: &str,
@@ -167,11 +167,11 @@ pub(super) trait FydeClient: Send + Sync {
     /// [`crate::domains::sessions::Service::authenticated_request`]).
     async fn logout(&self) -> Result<()>;
 
-    /// Lists every session open on the account behind the currently
+    /// Lists every session open on the user behind the currently
     /// authenticated session, oldest first, alongside that session's own id.
     async fn list_sessions(&self) -> Result<(Vec<OpenSession>, String)>;
 
-    /// Closes `session_id`, one of the sessions of the account behind the
+    /// Closes `session_id`, one of the sessions of the user behind the
     /// currently authenticated session.
     async fn revoke_session(&self, session_id: &str) -> Result<()>;
 
@@ -388,7 +388,7 @@ impl FydeClient for GrpcClient {
                 device_name: device_name.to_string(),
                 replace_session_id: replace_session_id.unwrap_or_default().to_string(),
                 // Always a regular session: an app device counts toward the
-                // plan's session limit.
+                // user's session limit.
                 admin_session: false,
             })
             .await

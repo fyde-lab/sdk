@@ -316,7 +316,7 @@ pub trait Service: Send + Sync {
     /// the event. Doesn't check that `id` is cached; deleting an unknown or
     /// already deleted document is a no-op once consumed. A deleted
     /// document's content can be uploaded again afterwards. Its encrypted
-    /// upload stays on the server, still counted in the account's size.
+    /// upload stays on the server, still counted in the user's stored size.
     async fn delete_permanently(&self, id: Uuid) -> Result<()>;
 
     /// Deletes for good (see [`Self::delete_permanently`]) every document

@@ -49,7 +49,7 @@ pub(super) trait FydeClient: Send + Sync {
     /// `None` means "from the beginning of the changelog".
     async fn count_since(&self, id: Option<Uuid>) -> Result<u64>;
 
-    /// Hard-deletes this account's entries among `ids` on the server,
+    /// Hard-deletes this user's entries among `ids` on the server,
     /// releasing the size they took.
     async fn prune_entries(&self, ids: Vec<Uuid>) -> Result<Pruned>;
 }

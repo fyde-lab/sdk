@@ -17,15 +17,14 @@ pub(crate) use models::FakeUsage;
 pub use models::Usage;
 pub use service::UsageClient;
 
-/// The plan the signed-in account is on, and how much of each of its
-/// limits the account currently uses — over the server's
-/// `usage.v1.UsageService`.
+/// The signed-in user's quotas, and how much of each of them the user
+/// currently uses — over the server's `usage.v1.UsageService`.
 #[cfg_attr(test, automock)]
 #[async_trait]
 pub trait Service: Send + Sync {
-    /// Fetches the signed-in account's plan, limits and current usage.
-    /// Always asks the server: nothing is cached locally, since every
-    /// device of the account changes these figures.
+    /// Fetches the signed-in user's quotas and current usage. Always asks
+    /// the server: nothing is cached locally, since every device of the
+    /// user changes these figures.
     async fn get_usage(&self) -> Result<Usage>;
 }
 

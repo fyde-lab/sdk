@@ -162,8 +162,8 @@ pub(super) fn user_message(code: ErrorCode, language: Language) -> &'static str 
             "Cette action est impossible pour le moment. Veuillez réessayer.",
         ),
         ErrorCode::QuotaExceeded => (
-            "Your plan's limit is reached.",
-            "La limite de votre offre est atteinte.",
+            "You've reached your limit.",
+            "Vous avez atteint votre limite.",
         ),
         ErrorCode::NotSupportedByServer => (
             "The server doesn't support this feature yet.",

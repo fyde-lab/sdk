@@ -202,15 +202,14 @@ methods, used behind `Arc<dyn Service>`), `models.rs`, `service.rs` and adapters
   (`user_deletion.v1`, an OPAQUE exchange that opens no session; the server marks the user
   and erases it in the background), then wipes this device like `logout`; a server refusal
   deletes nothing locally (`PERMISSION_DENIED` → `InvalidCredentials`, `FAILED_PRECONDITION` →
-  `UserDeletionRefused`). It never deletes the user's account: accounts (plans, ...) are
-  managed outside of the SDK and the app, by admins (`admin.v1`). Don't add account deletion.
+  `UserDeletionRefused`).
 - **secrets** (crate-private): OS credential store (`keyring-core`, only Linux tested), with an
   `insecure_secrets` table fallback only when `allow_insecure_storage` is passed. Android apps
   must call `Keyring.initializeNdkContext(context)` before `Client::init` (`system_language`
   reads the device locale over JNI through it too: Android has no `LANG`).
 - **sessions** (crate-private): `authenticated_request`, `check_response`, `is_connected`.
 - **scripts**: reads scripts from `scripts.v1` and enables/disables them per script on the
-  server, where the plan quota is also enforced. Writing scripts and icons is admin-only and not
+  server, where the user's quota is also enforced. Writing scripts and icons is admin-only and not
   in this SDK. A script can be installed several times (one *installation* per site account,
   each with its own id, label and optional `folder_id`), published as
   `ScriptInstalled`/`Installation*`/`ScriptUninstalled` events. A string `ScriptParameter` may carry `choices`, and

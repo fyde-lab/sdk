@@ -26,7 +26,7 @@ impl Service for UsageClient {
         self.grpc
             .get_usage()
             .await
-            .context("failed to fetch the account's plan usage")
+            .context("failed to fetch the user's quotas and usage")
     }
 }
 
