@@ -206,6 +206,27 @@ mod tests {
     }
 
     #[test]
+    fn month_period_spans_the_whole_calendar_month() {
+        let lua = lua("");
+
+        let periods: String = eval(
+            &lua,
+            r#"local out = {}
+               for _, ym in ipairs({ { 2024, 2 }, { "2025", "02" }, { 2025, 4 }, { 2025, 12 }, { 2025, 13 }, { nil, 1 } }) do
+                 local first, last = fyde.helpers.month_period(ym[1], ym[2])
+                 out[#out + 1] = first and (first.value .. ".." .. last.value) or "nil"
+               end
+               return table.concat(out, " ")"#,
+        );
+
+        assert_eq!(
+            periods,
+            "2024-02-01..2024-02-29 2025-02-01..2025-02-28 2025-04-01..2025-04-30 \
+             2025-12-01..2025-12-31 nil nil"
+        );
+    }
+
+    #[test]
     fn attribute_helpers_give_nil_for_what_they_cant_read() {
         let lua = lua("");
 

@@ -146,6 +146,20 @@ local function date_value(text)
   return iso and { type = "date", value = iso } or nil
 end
 
+-- The `period_start` and `period_end` `date`s of calendar month `month` (1-12) of `year`
+-- (numbers or digit text), else nil, nil: `local first, last = helpers.month_period(2025, 2)`.
+local function month_period(year, month)
+  year, month = tonumber(year), tonumber(month)
+  if not year or not month or month < 1 or month > 12 or year ~= math.floor(year) or month ~= math.floor(month) then
+    return nil, nil
+  end
+  local last = iso_date(string.format("31/%d/%d", month, year))
+    or iso_date(string.format("30/%d/%d", month, year))
+    or iso_date(string.format("29/%d/%d", month, year))
+    or iso_date(string.format("28/%d/%d", month, year))
+  return { type = "date", value = string.format("%04d-%02d-01", year, month) }, { type = "date", value = last }
+end
+
 -- A `string` of `value` (text or a number) with its whitespace collapsed, else nil (also when
 -- blank). Cut at 1024 bytes, the longest an attribute's text may be.
 local function string_value(value)
@@ -438,6 +452,7 @@ return {
   amount = amount,
   minor_amount = minor_amount,
   date_value = date_value,
+  month_period = month_period,
   string_value = string_value,
   integer_value = integer_value,
   float_value = float_value,
