@@ -54,6 +54,28 @@ local function sanitize(name)
   return name
 end
 
+-- The ISO `YYYY-MM-DD` form of the calendar date `text` starts with (`2025-01-31`, or a
+-- timestamp like `2025-01-31T10:00:00Z`) or is written as day first (`31/01/2025`,
+-- `31.01.2025`, `31-01-2025`, `1/2/2025`), else nil: also for a day that doesn't exist. What
+-- `fyde.save_document`'s `issued_on` takes, which fails the upload on anything else.
+local function iso_date(text)
+  text = trim(text)
+  local year, month, day = text:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)")
+  if not year then
+    day, month, year = text:match("^(%d%d?)[/%.%-](%d%d?)[/%.%-](%d%d%d%d)$")
+  end
+  year, month, day = tonumber(year), tonumber(month), tonumber(day)
+  if not year or month < 1 or month > 12 or day < 1 then
+    return nil
+  end
+  local leap = (year % 4 == 0 and year % 100 ~= 0) or year % 400 == 0
+  local days = ({ 31, leap and 29 or 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 })[month]
+  if day > days then
+    return nil
+  end
+  return string.format("%04d-%02d-%02d", year, month, day)
+end
+
 -- Asks the user for a one-time code through fyde.input.ask; an unanswered/empty prompt (or no
 -- input handler at all, e.g. an unattended run) is an MFA failure.
 local function ask_code(question)
@@ -307,6 +329,7 @@ return {
   contains_any = contains_any,
   trim = trim,
   sanitize = sanitize,
+  iso_date = iso_date,
   ask_code = ask_code,
   base64url_decode = base64url_decode,
   url_encode = url_encode,
