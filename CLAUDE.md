@@ -25,9 +25,7 @@ FYDE_TEST_MODELS_DIR=/some/dir cargo test -- --ignored multilingual_e5  # real-m
   `shell.nix` and the toolchain file on the same version),
   `protobuf`, `dbus` (the Secret Service keyring), and the `webkitgtk`/`gtk3` that
   `fyde-browser-wry`'s `wry` needs (not `fyde-sdk` itself). No `cmake`/`bindgen`.
-- `build.rs` runs `buf export` (needs `buf` + network) unless `FYDE_PROTO_DIR` is set. On
-  static-ONNX targets, `ort-sys` downloads pyke's library on the first build (`ORT_LIB_PATH` to
-  use a local one).
+- `build.rs` runs `buf export` (needs `buf` + network) unless `FYDE_PROTO_DIR` is set.
 
 ## Non-negotiable rules
 
@@ -86,9 +84,8 @@ encrypts/decrypts, storage adapters (`storage_sqlite.rs`, `SqliteClient`) only r
   then renames the file into place. Pin new models to a fixed revision, never a branch.
   `Client::init` never waits on a download: `documents::start_model_loading` loads the embedding
   model in the background. Unit tests that `init` a `Client`
-  pass a regular file as `models_dir`. Every model run (a session's `run`, a `tools::tract`
-  model's `run`) goes through `tools::onnx::exclusively`, so models take turns instead of each
-  taking its threads.
+  pass a regular file as `models_dir`. Every model run (a `tools::tract` model's `run`) goes
+  through `tools::onnx::exclusively`, so models take turns instead of each taking its threads.
 - Every `reqwest` client starts from `tools::http::client_builder` (rustls on `ring`). Keep
   `rustls`' default features off everywhere, or `aws-lc-rs` and its slow C build come back.
   Under `browser_emulation`, the default headers are `uagent`'s captured Firefox headers (pinned
@@ -249,25 +246,14 @@ methods, used behind `Arc<dyn Service>`), `models.rs`, `service.rs` and adapters
 - **icons** (read-through cache, never revalidated), **settings** (callers' keys are prefixed
   `app.`), **server_state** (never fails), **usage** (never cached).
 
-### On-device models and ONNX Runtime
+### On-device models
 
-`tools::models` is the pinned registry and `ModelStore` (see its module doc). `tools::onnx` loads
-sessions and tokenizers. The embedder runs on `tract` instead (`tools::tract`: pure-Rust ONNX
-inference, nothing to link or ship), pinned exactly with the `tract-linalg` it turns
-`multithread-mm` on for: **bump them together**. Its crates are optimized in dev builds
-(`[profile.dev.package.*]`); an app's own debug profile needs the same, or embedding is ~50×
-slower. ONNX Runtime remains for GLiNER only. `ort` is pinned `=2.0.0-rc.13` (release candidates
-break between each other: bump it deliberately). Linking is per target, decided by the
-two target-specific `ort` entries in `Cargo.toml` and `build.rs`'s `ort_links_statically`.
-**Keep all three in sync.**
-
-- **Static** (pyke ONNX Runtime 1.28): Linux gnu x86_64/arm64, macOS arm64, Windows MSVC, iOS
-  arm64 + arm64 simulator. The app's link step must pass on the staticlib's `native-static-libs`
-  (`c++`, `Foundation`, `CoreML`).
-- **`load-dynamic`** (every Android ABI, Intel macOS, x86_64 iOS sim, musl, ...): loads
-  `ORT_DYLIB_PATH` or the system library. A missing library or one older than 1.17 is
-  `ModelLoadFailed`, never a panic. Android ships the `onnxruntime-android` AAR (keep it on 1.28.x).
-  Android arm64 stays dynamic on purpose (static would need `libc++_shared.so`).
+`tools::models` is the pinned registry and `ModelStore` (see its module doc). Models run on
+`tract` (`tools::tract`: pure-Rust ONNX inference, nothing to link or ship on any target), pinned
+exactly with the `tract-linalg` it turns `multithread-mm` on for: **bump them together**.
+`tools::onnx` loads their tokenizers and holds `exclusively`. The tract crates are optimized in
+dev builds (`[profile.dev.package.*]`); an app's own debug profile needs the same, or embedding
+is ~50× slower.
 
 ### Local database (`tools/sql/sqlite.rs`, `migrations/`)
 

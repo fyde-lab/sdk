@@ -1,6 +1,5 @@
-# Weekly, grouped update PRs. `ort` (pinned exactly to a release candidate,
-# bumped by hand: see CLAUDE.md) and `uagent` (pinned: a patch release
-# changes the headers scrapers send) are left to people.
+# Weekly, grouped update PRs. `uagent` (pinned: a patch release changes the
+# headers scrapers send) is left to people.
 version: 2
 updates:
   - package-ecosystem: cargo
@@ -9,7 +8,6 @@ updates:
       interval: weekly
     open-pull-requests-limit: 5
     ignore:
-      - dependency-name: ort
       - dependency-name: uagent
     groups:
       cargo-patch-and-minor:
