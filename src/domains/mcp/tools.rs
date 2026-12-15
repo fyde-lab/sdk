@@ -213,6 +213,9 @@ struct DocumentSummary {
     r#type: Option<DocumentType>,
     /// `null` at the root ("À classer").
     folder_id: Option<Uuid>,
+    /// The date it was issued on, as printed on it (`YYYY-MM-DD`), `null`
+    /// when it isn't known.
+    issued_on: Option<String>,
     /// The data read from it (`reference`, `amount`, `due_date`, ...).
     attributes: BTreeMap<String, AttributeValue>,
 }
@@ -228,6 +231,7 @@ impl From<Metadata> for DocumentSummary {
             size: metadata.size,
             r#type: metadata.r#type,
             folder_id: metadata.folder_id,
+            issued_on: metadata.issued_on,
             attributes: metadata
                 .attributes
                 .into_iter()

@@ -47,7 +47,10 @@ encrypts/decrypts, storage adapters (`storage_sqlite.rs`, `SqliteClient`) only r
   Add one only deliberately, because older clients then fail to decode the whole metadata (or
   the `AttributeDefined` event).
 - Default attributes (`documents/attributes/defaults.rs`): never remove one nor change its type
-  or name, since documents and the user's own definitions refer to them by name.
+  or name, since documents and the user's own definitions refer to them by name. The one
+  exception, `issued_on`, became `Metadata::issued_on`: `documents::lift_issued_on` moves older
+  events' attribute into it as they're read (`MetadataWire`, `DocumentAttributesUpdated`), and
+  no attribute may take that name since.
 - `Metadata` is positional MessagePack (`MetadataWire`, which keeps slots for removed fields):
   never remove a field, and give new fields `#[serde(default)]`.
 - Changelog event payloads must keep decoding forever. `EventType` has one variant per action
@@ -161,6 +164,10 @@ methods, used behind `Arc<dyn Service>`), `models.rs`, `service.rs` and adapters
   layer via `hayro`; no OCR, so a scan has only whatever text layer it carries),
   `language.rs` (the transcript's language as ISO 639-1, via `whatlang`, set once at upload in
   `Metadata::language`), `classification/` (zero-shot type + content-based folder guess), `embedder.rs`,
+  `Metadata::issued_on` (the date a document was issued on, `YYYY-MM-DD` or `None`, its own
+  indexed `documents.issued_on` column, declared in `0002` before the blobs, published with the
+  type and attributes in
+  `DocumentAttributesUpdated`; scripts set it through `fyde.save_document`'s `issued_on`),
   `thumbnail.rs` (drawn only by the background job; `thumbnail(id)` never draws). Transcription, embedding and classification run at upload, never
   on consumption. The transcript and attributes travel in the event; embeddings never do.
   Nothing reads attributes off a document's text: an upload carries those its caller gives

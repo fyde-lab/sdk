@@ -27,6 +27,10 @@ CREATE TABLE IF NOT EXISTS documents (
     -- ISO 639-1 code guessed from its transcript at upload), NULL when it
     -- couldn't be told.
     language TEXT,
+    -- The date the document was issued on (`Metadata::issued_on`, an ISO
+    -- 8601 `YYYY-MM-DD` date, so it sorts chronologically as plain text),
+    -- NULL when it isn't known.
+    issued_on TEXT,
     -- When it went to the bin, in Unix seconds (from the `DocumentTrashed`
     -- event's id), or NULL outside it. A document in the bin is left out of
     -- every listing, search, facet and similarity until it's restored, or
@@ -51,6 +55,9 @@ CREATE TABLE IF NOT EXISTS documents (
 CREATE INDEX IF NOT EXISTS documents_checksum ON documents (checksum);
 
 CREATE INDEX IF NOT EXISTS documents_folder_id ON documents (folder_id);
+
+-- Sorts and filters documents on the date they were issued on.
+CREATE INDEX documents_issued_on ON documents (issued_on);
 
 -- The documents still waiting for their thumbnail, newest first, without
 -- scanning the table.

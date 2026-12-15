@@ -102,6 +102,7 @@ pub use models::{
 };
 #[cfg(any(test, feature = "testing"))]
 pub use models::{FakeDocument, FakeMetadata, FakeTrashedDocument};
+pub(crate) use models::{ISSUED_ON, lift_issued_on};
 #[cfg(test)]
 pub(crate) use service::DocumentIndexer;
 pub use service::is_supported_document;

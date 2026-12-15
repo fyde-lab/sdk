@@ -58,3 +58,14 @@ pub(crate) fn random_past_timestamp() -> i64 {
         .map_or(0, |since_epoch| since_epoch.as_secs()) as i64;
     now - random_u64(30 * 24 * 60 * 60) as i64
 }
+
+/// A random, real `YYYY-MM-DD` calendar date, from 2000 to 2025 (every
+/// month's 1st to 28th, so always one that exists).
+pub(crate) fn random_past_date() -> String {
+    format!(
+        "{}-{:02}-{:02}",
+        2000 + random_u64(26),
+        1 + random_u64(12),
+        1 + random_u64(28)
+    )
+}

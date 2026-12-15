@@ -400,6 +400,7 @@ impl Tools for VaultTools {
                 folder_id: input.folder_id,
                 within_folder_id: None,
                 attributes: Default::default(),
+                issued_on: None,
             })
             .await
             .context("failed to upload the document")
@@ -1283,6 +1284,7 @@ mod tests {
                 folder_id: None,
                 within_folder_id: None,
                 attributes: Default::default(),
+                issued_on: None,
             }))
             .times(1)
             .return_once(move |_| Ok(id));

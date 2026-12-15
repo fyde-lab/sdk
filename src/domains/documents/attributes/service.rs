@@ -7,6 +7,7 @@ use uuid::Uuid;
 use crate::domains::changelog::{Change, Service as ChangelogService};
 use crate::{ErrorContext as _, ErrorKind, Result};
 
+use super::super::ISSUED_ON;
 use super::defaults::{DEFAULT_ATTRIBUTES, find_default};
 use super::storage::Storage;
 use super::{Attribute, AttributeDefinition, Service, SetAttributeRequest};
@@ -229,9 +230,16 @@ pub(crate) fn check_values(attributes: &BTreeMap<String, Attribute>) -> Result<(
 }
 
 /// Rejects a name that isn't `snake_case` ASCII (a lowercase letter, then
-/// lowercase letters, digits or underscores), or is longer than
-/// [`MAX_ATTRIBUTE_NAME_LEN`].
+/// lowercase letters, digits or underscores), is longer than
+/// [`MAX_ATTRIBUTE_NAME_LEN`], or is [`ISSUED_ON`]'s: the default attribute
+/// that became [`crate::Metadata::issued_on`].
 pub(super) fn check_attribute_name(name: &str) -> Result<()> {
+    if name == ISSUED_ON {
+        return Err(ErrorKind::InvalidAttribute(format!(
+            "{ISSUED_ON:?} is a document's own field, not an attribute"
+        ))
+        .into());
+    }
     let mut chars = name.chars();
     let is_snake_case = chars.next().is_some_and(|c| c.is_ascii_lowercase())
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
@@ -325,7 +333,7 @@ fn check_attribute_value(name: &str, attribute: &Attribute) -> Result<()> {
 
 /// Whether `value` is an ISO 8601 calendar date, `YYYY-MM-DD`, of a year
 /// from 1 to 9999 — a day that actually exists, leap years included.
-fn is_calendar_date(value: &str) -> bool {
+pub(crate) fn is_calendar_date(value: &str) -> bool {
     let bytes = value.as_bytes();
     let digits_at = |range: std::ops::Range<usize>| bytes[range].iter().all(u8::is_ascii_digit);
     if bytes.len() != 10
@@ -393,7 +401,7 @@ mod tests {
             ("ratio_2".to_string(), Attribute::Float(0.5)),
             ("paid".to_string(), Attribute::Boolean(true)),
             (
-                "issued_on".to_string(),
+                "due_on".to_string(),
                 Attribute::Date("2024-02-29".to_string()),
             ),
             (
@@ -414,6 +422,14 @@ mod tests {
         for name in ["", " ", "Price", "net-pay", "2nd", "_price", "prix_été"] {
             assert_invalid(check_one(name, Attribute::Integer(1)));
         }
+    }
+
+    #[test]
+    fn check_values_rejects_issued_on_which_is_a_field_of_its_own() {
+        assert_invalid(check_one(
+            "issued_on",
+            Attribute::Date("2026-01-31".to_string()),
+        ));
     }
 
     #[test]
