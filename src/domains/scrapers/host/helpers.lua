@@ -76,6 +76,110 @@ local function iso_date(text)
   return string.format("%04d-%02d-%02d", year, month, day)
 end
 
+-- ---------------------------------------------------------------------------------------------
+-- Document attributes: each builds one `fyde.save_document` `attributes` value, tagged with its
+-- type, from what a site gives, or nil for anything it can't read, so that a table of them
+-- simply leaves that attribute out (`attributes = { total_amount = helpers.amount(cell) }`).
+-- ---------------------------------------------------------------------------------------------
+
+-- The number `value` is (a Lua number, or text like `"1 234,56 €"`, `"-12.5"`, `"1.234,56"`,
+-- `"1,234.56"`), else nil. With both `,` and `.` the last one is the decimal separator; a lone
+-- `,` or `.` is a decimal one, several are thousands separators. Spaces, an apostrophe, a
+-- currency sign or unit around the digits are ignored; a `-` before the digits makes it negative.
+local function parse_number(value)
+  if type(value) == "number" then
+    return value == value and value ~= math.huge and value ~= -math.huge and value or nil
+  end
+  if type(value) ~= "string" then
+    return nil
+  end
+  local text = value:gsub("\u{2212}", "-"):gsub("\u{a0}", ""):gsub("\u{202f}", ""):gsub("[%s']", "")
+  local negative = text:find("^[^%d]*%-") ~= nil
+  text = (text:match("%d[%d%.,]*") or ""):gsub("[%.,]+$", "")
+  if text == "" then
+    return nil
+  end
+  local commas, dots = select(2, text:gsub(",", "")), select(2, text:gsub("%.", ""))
+  local decimal
+  if commas > 0 and dots > 0 then
+    decimal = text:match(".*([,%.])")
+  elseif commas == 1 then
+    decimal = ","
+  elseif dots == 1 then
+    decimal = "."
+  end
+  local int, frac = text, ""
+  if decimal then
+    int, frac = text:match("^(.*)%" .. decimal .. "(%d*)$")
+  end
+  local number = tonumber((int:gsub("[%.,]", "")) .. "." .. (frac ~= "" and frac or "0"))
+  if not number then
+    return nil
+  end
+  return negative and -number or number
+end
+
+-- An `amount` of `currency` (an ISO 4217 code, `"EUR"` when nil) from `value` in major units:
+-- a number (`12.5`) or text (`"1 234,56 €"`), else nil. Cents are rounded to the nearest.
+local function amount(value, currency)
+  local number = parse_number(value)
+  if not number then
+    return nil
+  end
+  local cents = number < 0 and -math.floor(-number * 100 + 0.5) or math.floor(number * 100 + 0.5)
+  return { type = "amount", value = { minor_units = math.tointeger(cents), currency = currency or "EUR" } }
+end
+
+-- An `amount` of `currency` (`"EUR"` when nil) from `value` already in minor units (cents),
+-- as many APIs give them: an integer or integer text, else nil.
+local function minor_amount(value, currency)
+  local number = parse_number(value)
+  if not number or number ~= math.floor(number) then
+    return nil
+  end
+  return { type = "amount", value = { minor_units = math.tointeger(number), currency = currency or "EUR" } }
+end
+
+-- A `date` from what `iso_date` reads, else nil.
+local function date_value(text)
+  local iso = type(text) == "string" and iso_date(text) or nil
+  return iso and { type = "date", value = iso } or nil
+end
+
+-- A `string` of `value` (text or a number) with its whitespace collapsed, else nil (also when
+-- blank). Cut at 1024 bytes, the longest an attribute's text may be.
+local function string_value(value)
+  if type(value) == "number" then
+    value = math.tointeger(value) and tostring(math.tointeger(value)) or tostring(value)
+  end
+  if type(value) ~= "string" then
+    return nil
+  end
+  value = trim(value:gsub("%s+", " "))
+  if value == "" then
+    return nil
+  end
+  if #value > 1024 then
+    value = value:sub(1, 1024):gsub("[\128-\191]*$", ""):gsub("[\192-\255]$", "")
+  end
+  return { type = "string", value = value }
+end
+
+-- An `integer` from `value` (a number or text holding a whole number), else nil.
+local function integer_value(value)
+  local number = parse_number(value)
+  if not number or number ~= math.floor(number) then
+    return nil
+  end
+  return { type = "integer", value = math.tointeger(number) }
+end
+
+-- A `float` from `value` (a number or text like `"152,3 kWh"`), else nil.
+local function float_value(value)
+  local number = parse_number(value)
+  return number and { type = "float", value = number + 0.0 } or nil
+end
+
 -- Asks the user for a one-time code through fyde.input.ask; an unanswered/empty prompt (or no
 -- input handler at all, e.g. an unattended run) is an MFA failure.
 local function ask_code(question)
@@ -330,6 +434,13 @@ return {
   trim = trim,
   sanitize = sanitize,
   iso_date = iso_date,
+  parse_number = parse_number,
+  amount = amount,
+  minor_amount = minor_amount,
+  date_value = date_value,
+  string_value = string_value,
+  integer_value = integer_value,
+  float_value = float_value,
   ask_code = ask_code,
   base64url_decode = base64url_decode,
   url_encode = url_encode,

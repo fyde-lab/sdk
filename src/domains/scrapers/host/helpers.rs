@@ -22,6 +22,8 @@ pub(super) fn table(lua: &Lua) -> LuaResult<Table> {
 
 #[cfg(test)]
 mod tests {
+    use mlua::LuaSerdeExt;
+
     use super::*;
 
     /// A VM whose `fyde` global holds `fyde.helpers` and the real
@@ -134,6 +136,125 @@ mod tests {
             dates,
             "2025-01-31 2025-01-31 2025-01-31 2024-02-01 2024-02-29 nil nil nil nil nil"
         );
+    }
+
+    #[test]
+    fn parse_number_reads_french_and_english_notations_and_nothing_else() {
+        let lua = lua("");
+
+        let numbers: String = eval(
+            &lua,
+            r#"local out = {}
+               for i, text in ipairs({ "1 234,56 €", "1\u{a0}234,56\u{202f}€", "-12.5", "12,50 EUR",
+                 "1.234,56", "1,234.56", "1,234,567", "1.234.567", "EUR -3,10", "\u{2212}7", "152 kWh",
+                 "42", "", "abc", "12," }) do
+                 out[i] = tostring(fyde.helpers.parse_number(text))
+               end
+               out[#out + 1] = tostring(fyde.helpers.parse_number(3.5))
+               out[#out + 1] = tostring(fyde.helpers.parse_number(0 / 0))
+               return table.concat(out, " ")"#,
+        );
+
+        assert_eq!(
+            numbers,
+            "1234.56 1234.56 -12.5 12.5 1234.56 1234.56 1234567.0 1234567.0 -3.1 -7.0 152.0 \
+             42.0 nil nil 12.0 3.5 nil"
+        );
+    }
+
+    #[test]
+    fn attribute_helpers_build_typed_values_save_document_takes() {
+        let lua = lua("");
+
+        let attributes: serde_json::Value = lua
+            .from_value(
+                lua.load(
+                    r#"local h = fyde.helpers
+                       return {
+                         total_amount = h.amount("1 234,56 €"),
+                         tax_amount = h.amount(-0.125, "USD"),
+                         net_pay = h.minor_amount(215050),
+                         balance = h.minor_amount("-310"),
+                         due_on = h.date_value("31/01/2025"),
+                         reference = h.string_value("  FA  2025-01 \n"),
+                         contract_reference = h.string_value(123456),
+                         tax_year = h.integer_value("2024"),
+                         consumption_kwh = h.float_value("152,3 kWh"),
+                         worked_days = h.float_value(20),
+                       }"#,
+                )
+                .eval()
+                .unwrap(),
+            )
+            .unwrap();
+
+        assert_eq!(
+            attributes,
+            serde_json::json!({
+                "total_amount": { "type": "amount", "value": { "minor_units": 123456, "currency": "EUR" } },
+                "tax_amount": { "type": "amount", "value": { "minor_units": -13, "currency": "USD" } },
+                "net_pay": { "type": "amount", "value": { "minor_units": 215050, "currency": "EUR" } },
+                "balance": { "type": "amount", "value": { "minor_units": -310, "currency": "EUR" } },
+                "due_on": { "type": "date", "value": "2025-01-31" },
+                "reference": { "type": "string", "value": "FA 2025-01" },
+                "contract_reference": { "type": "string", "value": "123456" },
+                "tax_year": { "type": "integer", "value": 2024 },
+                "consumption_kwh": { "type": "float", "value": 152.3 },
+                "worked_days": { "type": "float", "value": 20.0 },
+            })
+        );
+    }
+
+    #[test]
+    fn attribute_helpers_give_nil_for_what_they_cant_read() {
+        let lua = lua("");
+
+        let all_nil: bool = eval(
+            &lua,
+            r#"local h = fyde.helpers
+               return h.amount("n/a") == nil and h.amount(nil) == nil
+                 and h.minor_amount(1.5) == nil and h.date_value("janvier") == nil
+                 and h.date_value(nil) == nil and h.string_value("  ") == nil
+                 and h.string_value({}) == nil and h.integer_value("2,5") == nil
+                 and h.float_value(nil) == nil"#,
+        );
+
+        assert!(all_nil);
+    }
+
+    #[test]
+    fn attribute_helpers_values_decode_as_attributes() {
+        let lua = lua("");
+
+        let attributes: std::collections::BTreeMap<String, crate::domains::documents::attributes::Attribute> = lua
+            .from_value(
+                lua.load(
+                    r#"local h = fyde.helpers
+                       return { total_amount = h.amount("12,34"), due_on = h.date_value("2025-01-31"),
+                         reference = h.string_value("A1"), tax_year = h.integer_value(2024),
+                         consumption_kwh = h.float_value("3") }"#,
+                )
+                .eval()
+                .unwrap(),
+            )
+            .unwrap();
+
+        assert_eq!(
+            attributes["total_amount"],
+            crate::domains::documents::attributes::Attribute::Amount {
+                minor_units: 1234,
+                currency: "EUR".to_string()
+            }
+        );
+        assert_eq!(
+            attributes["tax_year"],
+            crate::domains::documents::attributes::Attribute::Integer(2024)
+        );
+        assert_eq!(
+            attributes["consumption_kwh"],
+            crate::domains::documents::attributes::Attribute::Float(3.0)
+        );
+        crate::domains::documents::attributes::check_values(&attributes).unwrap();
     }
 
     #[test]
