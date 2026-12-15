@@ -312,6 +312,15 @@ pub(crate) enum ErrorKind {
     Grpc(#[from] tonic::Status),
     #[error("invalid grpc endpoint: {0}")]
     InvalidEndpoint(String),
+    /// A request to the script store (`tools::store`) that got no answer
+    /// or an unreadable one. Not `#[from]`: the scrapers' and the model
+    /// downloads' `reqwest` errors mean something else.
+    #[error("store request error: {0}")]
+    Store(#[source] reqwest::Error),
+    #[error("the store answered HTTP {0}")]
+    StoreStatus(u16),
+    #[error("script {0} not found in the store")]
+    ScriptNotFound(uuid::Uuid),
     #[error(
         "invalid client name {0:?}: expected 1 to 64 ASCII letters, digits, '-', '_' or '.', not starting with '.'"
     )]
@@ -487,6 +496,16 @@ impl ErrorKind {
             ErrorKind::GrpcTransport(_) => ErrorCode::ServerUnreachable,
             ErrorKind::Grpc(status) => grpc_code(status.code()),
             ErrorKind::InvalidEndpoint(_) => ErrorCode::InvalidServerUrl,
+            ErrorKind::Store(err) if err.is_connect() => ErrorCode::ServerUnreachable,
+            ErrorKind::Store(err) if err.is_timeout() => ErrorCode::ServerTimeout,
+            ErrorKind::Store(err) if err.is_decode() => ErrorCode::InvalidServerResponse,
+            ErrorKind::Store(_) => ErrorCode::ServerError,
+            ErrorKind::StoreStatus(404) => ErrorCode::NotFoundOnServer,
+            ErrorKind::StoreStatus(408 | 504) => ErrorCode::ServerTimeout,
+            ErrorKind::StoreStatus(429 | 502 | 503) => ErrorCode::ServerUnavailable,
+            ErrorKind::StoreStatus(500..=599) => ErrorCode::ServerError,
+            ErrorKind::StoreStatus(_) => ErrorCode::InvalidServerResponse,
+            ErrorKind::ScriptNotFound(_) => ErrorCode::ScriptNotFound,
             ErrorKind::InvalidClientName(_) => ErrorCode::InvalidClientName,
             ErrorKind::ClientAlreadyRunning(_) => ErrorCode::ClientAlreadyRunning,
             ErrorKind::InvalidModelsDirectory { .. } => ErrorCode::InvalidModelsDirectory,

@@ -134,7 +134,8 @@ encrypts/decrypts, storage adapters (`storage_sqlite.rs`, `SqliteClient`) only r
 
 ## Architecture
 
-`Client::init(ClientConfig)` (`src/lib.rs`) opens a lazy gRPC channel (rustls + webpki roots),
+`Client::init(ClientConfig)` (`src/lib.rs`) opens a lazy gRPC channel (rustls + webpki roots) to
+the server and an HTTP client for the script store (`tools::store`),
 opens the SQLite DB (`Storage::Disk(dir)` → `<dir>/<client_name>/fyde.db`, or `Storage::Memory`),
 wires every domain and starts the background jobs (changelog consumer, thumbnails, model
 loading, scraper report uploads; each but the uploads can be turned off in
@@ -202,13 +203,15 @@ methods, used behind `Arc<dyn Service>`), `models.rs`, `service.rs` and adapters
   must call `Keyring.initializeNdkContext(context)` before `Client::init` (`system_language`
   reads the device locale over JNI through it too: Android has no `LANG`).
 - **sessions** (crate-private): `authenticated_request`, `check_response`, `is_connected`.
-- **scripts**: reads scripts from `scripts.v1` and enables/disables them per script on the
-  server, where the user's quota is also enforced. Writing scripts and icons is admin-only and not
-  in this SDK. A script can be installed several times (one *installation* per site account,
+- **scripts**: lists and fetches scripts from the script store (fyde-lab/store,
+  `ClientConfig::store_url`, through `tools::store`: its unauthenticated `/api/v1/` JSON, approved
+  versions only). The server knows nothing of scripts: never call it for one. Publishing and
+  reviewing scripts happen in the store, not in this SDK. Every `Script` carries `url`, the store's
+  address of its exact version, published with it in `ScriptInstalled`/`InstallationUpgraded`
+  (the last field, `#[serde(default)]`: older events have none). A script can be installed several times (one *installation* per site account,
   each with its own id, label and optional `folder_id`), published as
   `ScriptInstalled`/`Installation*`/`ScriptUninstalled` events. A string `ScriptParameter` may carry `choices`, and
-  `install_script` refuses a value outside them (`InvalidScriptParameterChoice` 5013). Callers
-  enable a script on install and disable it once its last installation is gone.
+  `install_script` refuses a value outside them (`InvalidScriptParameterChoice` 5013).
 - **scrapers**: Lua runs. `mlua::Lua` is `!Send`, so a VM is built inside `spawn_blocking` and
   never moves threads. Blocking host calls use `StopSignal::block_on`, never a bare
   `Handle::block_on`. `fyde.http` is `reqwest` with a `cookie_store` jar, and redirects are
@@ -247,7 +250,7 @@ methods, used behind `Arc<dyn Service>`), `models.rs`, `service.rs` and adapters
   `users`' `clear_local_state` shuts it down first. `http_server.rs` binds `127.0.0.1` only,
   checks the token in constant time, and has `rmcp` refuse foreign `Host`s and any `Origin`.
   Never log tool arguments or results.
-- **icons** (read-through cache, never revalidated), **settings** (callers' keys are prefixed
+- **icons** (from the store, read-through cache, never revalidated), **settings** (callers' keys are prefixed
   `app.`), **server_state** (never fails), **usage** (never cached).
 
 ### On-device models

@@ -3,23 +3,23 @@ use uuid::Uuid;
 
 use crate::{ErrorContext as _, Result};
 
-use super::grpc_client::FydeClient;
 use super::storage::Storage;
+use super::store_client::StoreClient;
 use super::{Icon, Service};
 
 /// The default [`Service`] implementation: a read-through cache in front of
-/// the injected `grpc` client, keeping every icon it sees in `storage`.
+/// the injected `store` client, keeping every icon it sees in `storage`.
 /// Since an icon never changes once created, a cached icon is served as is,
 /// never revalidated.
 pub(super) struct IconsClient<S: Storage> {
-    grpc: Box<dyn FydeClient>,
+    store: Box<dyn StoreClient>,
     storage: S,
 }
 
 impl<S: Storage> IconsClient<S> {
-    pub(super) fn new(grpc: impl FydeClient + 'static, storage: S) -> Self {
+    pub(super) fn new(store: impl StoreClient + 'static, storage: S) -> Self {
         Self {
-            grpc: Box::new(grpc),
+            store: Box::new(store),
             storage,
         }
     }
@@ -38,10 +38,10 @@ impl<S: Storage> Service for IconsClient<S> {
         }
 
         let icon = self
-            .grpc
+            .store
             .fetch_icon(id)
             .await
-            .with_context(|| format!("failed to fetch icon {id} from the server"))?;
+            .with_context(|| format!("failed to fetch icon {id} from the store"))?;
         self.storage
             .save(&icon)
             .await
@@ -57,11 +57,11 @@ mod tests {
 
     use super::*;
     use crate::domains::icons::FakeIcon;
-    use crate::domains::icons::grpc_client::MockFydeClient;
     use crate::domains::icons::storage::MockStorage;
+    use crate::domains::icons::store_client::MockStoreClient;
 
     #[tokio::test]
-    async fn fetch_icon_serves_a_cached_icon_without_asking_the_server() {
+    async fn fetch_icon_serves_a_cached_icon_without_asking_the_store() {
         let icon = FakeIcon::new().build();
         let mut storage = MockStorage::new();
         let cached = icon.clone();
@@ -70,9 +70,9 @@ mod tests {
             .with(eq(icon.id()))
             .times(1)
             .return_once(move |_| Ok(Some(cached)));
-        // No expectation on the gRPC mock: any call panics.
+        // No expectation on the store mock: any call panics.
 
-        let fetched = IconsClient::new(MockFydeClient::new(), storage)
+        let fetched = IconsClient::new(MockStoreClient::new(), storage)
             .fetch_icon(icon.id())
             .await
             .unwrap();
@@ -95,14 +95,15 @@ mod tests {
             .withf(move |saved| *saved == cached)
             .times(1)
             .returning(|_| Ok(()));
-        let mut grpc = MockFydeClient::new();
+        let mut store = MockStoreClient::new();
         let returned = icon.clone();
-        grpc.expect_fetch_icon()
+        store
+            .expect_fetch_icon()
             .with(eq(icon.id()))
             .times(1)
             .return_once(move |_| Ok(returned));
 
-        let fetched = IconsClient::new(grpc, storage)
+        let fetched = IconsClient::new(store, storage)
             .fetch_icon(icon.id())
             .await
             .unwrap();
@@ -111,17 +112,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fetch_icon_caches_nothing_when_the_server_fails() {
+    async fn fetch_icon_caches_nothing_when_the_store_fails() {
         let id = Uuid::new_v4();
         let mut storage = MockStorage::new();
         storage.expect_get().times(1).return_once(|_| Ok(None));
         storage.expect_save().never();
-        let mut grpc = MockFydeClient::new();
-        grpc.expect_fetch_icon()
+        let mut store = MockStoreClient::new();
+        store
+            .expect_fetch_icon()
             .times(1)
             .return_once(|_| Err(crate::ErrorKind::InvalidResponse("boom".to_string()).into()));
 
-        let result = IconsClient::new(grpc, storage).fetch_icon(id).await;
+        let result = IconsClient::new(store, storage).fetch_icon(id).await;
 
         assert!(result.is_err());
     }

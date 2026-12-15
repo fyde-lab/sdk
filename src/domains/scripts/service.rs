@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::future::Future;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -10,41 +9,20 @@ use crate::domains::changelog::{Change, Service as ChangelogService};
 use crate::domains::folders::Service as FoldersService;
 use crate::{ErrorContext as _, ErrorKind, Result};
 
-use super::grpc_client::{FydeClient, ScriptMetadataPage};
 use super::storage::Storage;
+use super::store_client::StoreClient;
 use super::{
     InstallScriptRequest, InstalledScript, MAX_INSTALLATION_LABEL_CHARS, Script, ScriptMetadata,
     ScriptParameterType, Service,
 };
 
-/// Collects every page of one of the server's paginated listings, from the
-/// first one on: `list_page` lists the page a token points at (`None` for
-/// the first), and listing stops at the page handing out no next token.
-async fn all_pages<F>(list_page: impl Fn(Option<String>) -> F) -> Result<Vec<ScriptMetadata>>
-where
-    F: Future<Output = Result<ScriptMetadataPage>>,
-{
-    let mut scripts = Vec::new();
-    let mut page_token = None;
-    loop {
-        let page = list_page(page_token)
-            .await
-            .context("failed to list a page of scripts")?;
-        scripts.extend(page.scripts);
-        match page.next_page_token {
-            Some(next_page_token) => page_token = Some(next_page_token),
-            None => return Ok(scripts),
-        }
-    }
-}
-
-/// The default [`Service`] implementation. Composes the injected `grpc`
-/// client for talking to the server's scripts service, `changelog` to
+/// The default [`Service`] implementation. Composes the injected `store`
+/// client reading the script store, `changelog` to
 /// publish script installations, `storage` to read installed scripts back
 /// once the changelog has materialized them locally, and `folders` to check
 /// the folder an installation files its documents in.
 pub(super) struct ScriptsClient<S: Storage> {
-    grpc: Box<dyn FydeClient>,
+    store: Box<dyn StoreClient>,
     storage: S,
     changelog: Arc<dyn ChangelogService>,
     folders: Arc<dyn FoldersService>,
@@ -52,13 +30,13 @@ pub(super) struct ScriptsClient<S: Storage> {
 
 impl<S: Storage> ScriptsClient<S> {
     pub(super) fn new(
-        grpc: impl FydeClient + 'static,
+        store: impl StoreClient + 'static,
         storage: S,
         changelog: Arc<dyn ChangelogService>,
         folders: Arc<dyn FoldersService>,
     ) -> Self {
         Self {
-            grpc: Box::new(grpc),
+            store: Box::new(store),
             storage,
             changelog,
             folders,
@@ -85,36 +63,17 @@ impl<S: Storage> ScriptsClient<S> {
 #[async_trait]
 impl<S: Storage> Service for ScriptsClient<S> {
     async fn fetch_script(&self, id: Uuid) -> Result<Script> {
-        self.grpc
+        self.store
             .fetch_script(id)
             .await
             .with_context(|| format!("failed to fetch script {id}"))
     }
 
-    async fn enable_script(&self, script_id: Uuid) -> Result<()> {
-        self.grpc
-            .enable_script(script_id)
-            .await
-            .with_context(|| format!("failed to enable script {script_id}"))
-    }
-
-    async fn disable_script(&self, script_id: Uuid) -> Result<()> {
-        self.grpc
-            .disable_script(script_id)
-            .await
-            .with_context(|| format!("failed to disable script {script_id}"))
-    }
-
-    async fn list_user_scripts(&self) -> Result<Vec<ScriptMetadata>> {
-        all_pages(|page_token| self.grpc.list_user_scripts(page_token))
-            .await
-            .context("failed to list the user's scripts")
-    }
-
     async fn list_public_scripts(&self) -> Result<Vec<ScriptMetadata>> {
-        all_pages(|page_token| self.grpc.list_public_scripts(page_token))
+        self.store
+            .list_scripts()
             .await
-            .context("failed to list the public scripts")
+            .context("failed to list the store's scripts")
     }
 
     async fn install_script(&self, request: InstallScriptRequest) -> Result<Uuid> {
@@ -141,7 +100,7 @@ impl<S: Storage> Service for ScriptsClient<S> {
         }
 
         let script = self
-            .grpc
+            .store
             .fetch_script(script_id)
             .await
             .with_context(|| format!("failed to fetch script {script_id} to install"))?;
@@ -340,8 +299,8 @@ mod tests {
     use crate::domains::folders::{
         FakeFolder, MockService as MockFoldersService, folders_listing, no_folders,
     };
-    use crate::domains::scripts::grpc_client::MockFydeClient;
     use crate::domains::scripts::storage::MockStorage;
+    use crate::domains::scripts::store_client::MockStoreClient;
     use crate::domains::scripts::{
         FakeInstalledScript, FakeScript, FakeScriptMetadata, ScriptParameter,
         ScriptParameterChoice, ScriptParameterType,
@@ -409,16 +368,16 @@ mod tests {
         }
     }
 
-    /// A gRPC mock serving `script` from a single `fetch_script` call.
-    fn grpc_fetching(script: Script) -> MockFydeClient {
+    /// A store mock serving `script` from a single `fetch_script` call.
+    fn store_fetching(script: Script) -> MockStoreClient {
         let id = script.id();
-        let mut mock_grpc = MockFydeClient::new();
-        mock_grpc
+        let mut mock_store = MockStoreClient::new();
+        mock_store
             .expect_fetch_script()
             .withf(move |requested_id| *requested_id == id)
             .times(1)
             .returning(move |_| Ok(script.clone()));
-        mock_grpc
+        mock_store
     }
 
     /// The installation `changelog` recorded as the one event it was sent,
@@ -448,7 +407,7 @@ mod tests {
         let parameters = HashMap::from([("username".to_string(), json!("alice"))]);
         let changelog = Arc::new(RecordingChangelog::default());
         let client = ScriptsClient::new(
-            grpc_fetching(script.clone()),
+            store_fetching(script.clone()),
             MockStorage::new(),
             changelog.clone(),
             unused_folders(),
@@ -475,14 +434,14 @@ mod tests {
     #[tokio::test]
     async fn install_script_gives_each_new_installation_its_own_id() {
         let script = FakeScript::new().build();
-        let mut mock_grpc = MockFydeClient::new();
+        let mut mock_store = MockStoreClient::new();
         let served = script.clone();
-        mock_grpc
+        mock_store
             .expect_fetch_script()
             .times(2)
             .returning(move |_| Ok(served.clone()));
         let client = ScriptsClient::new(
-            mock_grpc,
+            mock_store,
             MockStorage::new(),
             unused_changelog(),
             unused_folders(),
@@ -522,7 +481,7 @@ mod tests {
             .returning(|_| Ok(None));
         let changelog = Arc::new(RecordingChangelog::default());
         let client = ScriptsClient::new(
-            grpc_fetching(script.clone()),
+            store_fetching(script.clone()),
             storage,
             changelog.clone(),
             unused_folders(),
@@ -562,7 +521,7 @@ mod tests {
         let installation_id = installed.installation_id();
         let changelog = Arc::new(RecordingChangelog::default());
         let client = ScriptsClient::new(
-            grpc_fetching(new_script.clone()),
+            store_fetching(new_script.clone()),
             storage_holding(installed.clone()),
             changelog.clone(),
             folders_listing(vec![folder.clone()]),
@@ -620,7 +579,7 @@ mod tests {
         let installation_id = installed.installation_id();
         let changelog = Arc::new(RecordingChangelog::default());
         let client = ScriptsClient::new(
-            grpc_fetching(script.clone()),
+            store_fetching(script.clone()),
             storage_holding(installed.clone()),
             changelog.clone(),
             unused_folders(),
@@ -660,7 +619,7 @@ mod tests {
         let installation_id = installed.installation_id();
         let changelog = Arc::new(RecordingChangelog::default());
         let client = ScriptsClient::new(
-            grpc_fetching(script.clone()),
+            store_fetching(script.clone()),
             storage_holding(installed.clone()),
             changelog.clone(),
             unused_folders(),
@@ -694,7 +653,7 @@ mod tests {
         let script = script.build();
         let changelog = Arc::new(RecordingChangelog::default());
         let client = ScriptsClient::new(
-            grpc_fetching(script.clone()),
+            store_fetching(script.clone()),
             MockStorage::new(),
             changelog.clone(),
             unused_folders(),
@@ -817,7 +776,7 @@ mod tests {
             let script = FakeScript::new().build();
             let changelog = Arc::new(RecordingChangelog::default());
             let client = ScriptsClient::new(
-                grpc_fetching(script.clone()),
+                store_fetching(script.clone()),
                 MockStorage::new(),
                 changelog.clone(),
                 unused_folders(),
@@ -843,7 +802,7 @@ mod tests {
     async fn a_label_of_exactly_the_maximum_length_is_accepted() {
         let script = FakeScript::new().build();
         let client = ScriptsClient::new(
-            grpc_fetching(script.clone()),
+            store_fetching(script.clone()),
             MockStorage::new(),
             unused_changelog(),
             unused_folders(),
@@ -867,7 +826,7 @@ mod tests {
         let changelog = Arc::new(RecordingChangelog::default());
         // No storage or gRPC expectations: uninstalling only publishes.
         let client = ScriptsClient::new(
-            MockFydeClient::new(),
+            MockStoreClient::new(),
             MockStorage::new(),
             changelog.clone(),
             unused_folders(),
@@ -885,7 +844,7 @@ mod tests {
         let folder = FakeFolder::new().build();
         let changelog = Arc::new(RecordingChangelog::default());
         let client = ScriptsClient::new(
-            grpc_fetching(script.clone()),
+            store_fetching(script.clone()),
             MockStorage::new(),
             changelog.clone(),
             folders_listing(vec![FakeFolder::new().build(), folder.clone()]),
@@ -914,7 +873,7 @@ mod tests {
         let changelog = Arc::new(RecordingChangelog::default());
         // Strict mock: fetching the script panics.
         let client = ScriptsClient::new(
-            MockFydeClient::new(),
+            MockStoreClient::new(),
             MockStorage::new(),
             changelog.clone(),
             no_folders(),
@@ -945,7 +904,7 @@ mod tests {
             .build();
         let changelog = Arc::new(RecordingChangelog::default());
         let client = ScriptsClient::new(
-            grpc_fetching(script.clone()),
+            store_fetching(script.clone()),
             MockStorage::new(),
             changelog.clone(),
             unused_folders(),
@@ -993,7 +952,7 @@ mod tests {
             .build();
         let changelog = Arc::new(RecordingChangelog::default());
         let client = ScriptsClient::new(
-            grpc_fetching(script.clone()),
+            store_fetching(script.clone()),
             MockStorage::new(),
             changelog.clone(),
             unused_folders(),
@@ -1048,7 +1007,7 @@ mod tests {
             .build();
         let changelog = Arc::new(RecordingChangelog::default());
         let client = ScriptsClient::new(
-            grpc_fetching(script.clone()),
+            store_fetching(script.clone()),
             MockStorage::new(),
             changelog.clone(),
             unused_folders(),
@@ -1071,14 +1030,14 @@ mod tests {
     #[tokio::test]
     async fn install_script_fails_without_publishing_if_the_script_cannot_be_fetched() {
         let id = Uuid::now_v7();
-        let mut mock_grpc = MockFydeClient::new();
-        mock_grpc
+        let mut mock_store = MockStoreClient::new();
+        mock_store
             .expect_fetch_script()
             .times(1)
             .returning(|_| Err(ErrorKind::InvalidResponse("boom".to_string()).into()));
         let changelog = Arc::new(RecordingChangelog::default());
         let client = ScriptsClient::new(
-            mock_grpc,
+            mock_store,
             MockStorage::new(),
             changelog.clone(),
             unused_folders(),
@@ -1113,7 +1072,7 @@ mod tests {
             .returning(move || Ok(returned.clone()));
 
         let client = ScriptsClient::new(
-            MockFydeClient::new(),
+            MockStoreClient::new(),
             storage,
             unused_changelog(),
             unused_folders(),
@@ -1135,7 +1094,7 @@ mod tests {
             .returning(move |_| Ok(Some(returned.clone())));
 
         let client = ScriptsClient::new(
-            MockFydeClient::new(),
+            MockStoreClient::new(),
             storage,
             unused_changelog(),
             unused_folders(),
@@ -1153,7 +1112,7 @@ mod tests {
             .returning(|_| Ok(None));
 
         let client = ScriptsClient::new(
-            MockFydeClient::new(),
+            MockStoreClient::new(),
             storage,
             unused_changelog(),
             unused_folders(),
@@ -1167,19 +1126,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fetch_script_delegates_to_grpc() {
+    async fn fetch_script_reads_the_store() {
         let expected = FakeScript::new().build();
         let id = expected.id();
-        let returned = expected.clone();
-        let mut mock_grpc = MockFydeClient::new();
-        mock_grpc
-            .expect_fetch_script()
-            .withf(move |requested_id| *requested_id == id)
-            .times(1)
-            .returning(move |_| Ok(returned.clone()));
 
         let client = ScriptsClient::new(
-            mock_grpc,
+            store_fetching(expected.clone()),
             MockStorage::new(),
             unused_changelog(),
             unused_folders(),
@@ -1189,144 +1141,46 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn enable_script_delegates_to_grpc() {
-        let id = Uuid::now_v7();
-        let mut mock_grpc = MockFydeClient::new();
-        mock_grpc
-            .expect_enable_script()
-            .withf(move |script_id| *script_id == id)
+    async fn list_public_scripts_lists_the_stores_scripts() {
+        let scripts = vec![
+            FakeScriptMetadata::new().build(),
+            FakeScriptMetadata::new().build(),
+        ];
+        let mut mock_store = MockStoreClient::new();
+        let listed = scripts.clone();
+        mock_store
+            .expect_list_scripts()
             .times(1)
-            .returning(|_| Ok(()));
+            .return_once(move || Ok(listed));
 
         let client = ScriptsClient::new(
-            mock_grpc,
+            mock_store,
             MockStorage::new(),
             unused_changelog(),
             unused_folders(),
         );
 
-        client.enable_script(id).await.unwrap();
+        assert_eq!(client.list_public_scripts().await.unwrap(), scripts);
     }
 
     #[tokio::test]
-    async fn disable_script_delegates_to_grpc() {
-        let id = Uuid::now_v7();
-        let mut mock_grpc = MockFydeClient::new();
-        mock_grpc
-            .expect_disable_script()
-            .withf(move |script_id| *script_id == id)
+    async fn list_public_scripts_fails_if_the_store_fails() {
+        let mut mock_store = MockStoreClient::new();
+        mock_store
+            .expect_list_scripts()
             .times(1)
-            .returning(|_| Ok(()));
+            .return_once(|| Err(ErrorKind::StoreStatus(503).into()));
 
         let client = ScriptsClient::new(
-            mock_grpc,
-            MockStorage::new(),
-            unused_changelog(),
-            unused_folders(),
-        );
-
-        client.disable_script(id).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn list_user_scripts_fetches_every_page() {
-        let first = FakeScriptMetadata::new().build();
-        let second = FakeScriptMetadata::new().build();
-        let mut mock_grpc = MockFydeClient::new();
-        let first_page = ScriptMetadataPage {
-            scripts: vec![first.clone()],
-            next_page_token: Some("next".to_string()),
-        };
-        mock_grpc
-            .expect_list_user_scripts()
-            .withf(|page_token| page_token.is_none())
-            .times(1)
-            .return_once(move |_| Ok(first_page));
-        let last_page = ScriptMetadataPage {
-            scripts: vec![second.clone()],
-            next_page_token: None,
-        };
-        mock_grpc
-            .expect_list_user_scripts()
-            .withf(|page_token| page_token.as_deref() == Some("next"))
-            .times(1)
-            .return_once(move |_| Ok(last_page));
-
-        let client = ScriptsClient::new(
-            mock_grpc,
+            mock_store,
             MockStorage::new(),
             unused_changelog(),
             unused_folders(),
         );
 
         assert_eq!(
-            client.list_user_scripts().await.unwrap(),
-            vec![first, second]
+            client.list_public_scripts().await.unwrap_err().code(),
+            crate::ErrorCode::ServerUnavailable
         );
-    }
-
-    #[tokio::test]
-    async fn list_public_scripts_fetches_every_page() {
-        let first = FakeScriptMetadata::new().build();
-        let second = FakeScriptMetadata::new().build();
-        let mut mock_grpc = MockFydeClient::new();
-        let first_page = ScriptMetadataPage {
-            scripts: vec![first.clone()],
-            next_page_token: Some("next".to_string()),
-        };
-        mock_grpc
-            .expect_list_public_scripts()
-            .withf(|page_token| page_token.is_none())
-            .times(1)
-            .return_once(move |_| Ok(first_page));
-        let last_page = ScriptMetadataPage {
-            scripts: vec![second.clone()],
-            next_page_token: None,
-        };
-        mock_grpc
-            .expect_list_public_scripts()
-            .withf(|page_token| page_token.as_deref() == Some("next"))
-            .times(1)
-            .return_once(move |_| Ok(last_page));
-
-        let client = ScriptsClient::new(
-            mock_grpc,
-            MockStorage::new(),
-            unused_changelog(),
-            unused_folders(),
-        );
-
-        assert_eq!(
-            client.list_public_scripts().await.unwrap(),
-            vec![first, second]
-        );
-    }
-
-    #[tokio::test]
-    async fn list_public_scripts_fails_if_a_page_fails() {
-        let mut mock_grpc = MockFydeClient::new();
-        let first_page = ScriptMetadataPage {
-            scripts: vec![FakeScriptMetadata::new().build()],
-            next_page_token: Some("next".to_string()),
-        };
-        mock_grpc
-            .expect_list_public_scripts()
-            .withf(|page_token| page_token.is_none())
-            .times(1)
-            .return_once(move |_| Ok(first_page));
-        mock_grpc
-            .expect_list_public_scripts()
-            .withf(|page_token| page_token.is_some())
-            .times(1)
-            .return_once(|_| Err(ErrorKind::InvalidResponse("boom".to_string()).into()));
-
-        let client = ScriptsClient::new(
-            mock_grpc,
-            MockStorage::new(),
-            unused_changelog(),
-            unused_folders(),
-        );
-
-        client.list_public_scripts().await.unwrap_err();
     }
 }

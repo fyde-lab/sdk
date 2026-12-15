@@ -79,10 +79,8 @@ impl FydeClient for GrpcClient {
         })?;
 
         Ok(Usage {
-            max_scripts: limits.max_scripts,
             max_sessions: limits.max_sessions,
             max_size: limits.max_size,
-            enabled_scripts: usage.enabled_scripts,
             open_sessions: usage.open_sessions,
             total_size: usage.total_size,
         })

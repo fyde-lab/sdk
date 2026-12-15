@@ -116,6 +116,11 @@ pub struct ClientConfig {
     /// The `http://` or `https://` base URL of the fyde server to connect
     /// to (e.g. `http://127.0.0.1:40051`).
     pub url: String,
+    /// The `http://` or `https://` base URL of the script store
+    /// (fyde-lab/store, e.g. `http://127.0.0.1:40060`), where scripts and
+    /// their icons are listed and fetched from: the fyde server knows
+    /// nothing of scripts.
+    pub store_url: String,
     /// Identifies this client (e.g. `desktop`, `android`) among those
     /// sharing a [`Storage::Disk`] data directory: names the subdirectory
     /// its database lives in. 1 to 64 ASCII letters, digits, `-`, `_` or
@@ -241,6 +246,8 @@ impl Client {
         let secrets =
             open_secrets(&location, &sqlite).context("failed to open the secrets storage")?;
         let channel = lazy_channel(config.url).context("failed to set up the server channel")?;
+        let store =
+            tools::store::Store::new(&config.store_url).context("failed to set up the store")?;
         let models = Arc::new(tools::models::ModelStore::new(config.models_dir));
         let embedder = domains::documents::init_embedder(models.clone());
         // Downloaded and loaded as soon as the app starts (unless turned
@@ -286,10 +293,9 @@ impl Client {
         .await
         .context("failed to initialize changelog service")?;
         let folders = domains::folders::init(sqlite.pool().clone(), changelog.clone());
-        let icons = domains::icons::init(channel.clone(), sessions.clone(), sqlite.pool().clone());
+        let icons = domains::icons::init(store.clone(), sqlite.pool().clone());
         let scripts = domains::scripts::init(
-            channel.clone(),
-            sessions.clone(),
+            store,
             sqlite.pool().clone(),
             changelog.clone(),
             folders.clone(),
@@ -850,6 +856,7 @@ mod tests {
     async fn init_rejects_a_malformed_url() {
         let config = ClientConfig {
             url: "not a valid uri".to_string(),
+            store_url: "http://127.0.0.1:1".to_string(),
             client_name: "test".to_string(),
             storage: Storage::Memory,
             models_dir: std::env::temp_dir().join("fyde-sdk-test-models"),
@@ -864,6 +871,31 @@ mod tests {
 
         let err = match Client::init(config).await {
             Ok(_) => panic!("a malformed url must be rejected"),
+            Err(err) => err,
+        };
+
+        assert_eq!(err.code(), ErrorCode::InvalidServerUrl);
+    }
+
+    #[tokio::test]
+    async fn init_rejects_a_malformed_store_url() {
+        let config = ClientConfig {
+            url: "http://127.0.0.1:1".to_string(),
+            store_url: "store.example".to_string(),
+            client_name: "test".to_string(),
+            storage: Storage::Memory,
+            models_dir: std::env::temp_dir().join("fyde-sdk-test-models"),
+            background_jobs: BackgroundJobs::default(),
+            log_level: LogLevel::Off,
+            on_log: None,
+            on_document_change: None,
+            on_scraper_progress: None,
+            on_scraper_question: None,
+            browser_engine: None,
+        };
+
+        let err = match Client::init(config).await {
+            Ok(_) => panic!("a malformed store url must be rejected"),
             Err(err) => err,
         };
 
@@ -987,6 +1019,7 @@ mod tests {
         let models_dir = unusable_models_dir();
         let config = || ClientConfig {
             url: "http://127.0.0.1:1".to_string(),
+            store_url: "http://127.0.0.1:1".to_string(),
             client_name: "desktop".to_string(),
             storage: Storage::Disk(data_dir.clone()),
             models_dir: models_dir.path().to_path_buf(),
@@ -1071,6 +1104,7 @@ mod tests {
 
         let err = match Client::init(ClientConfig {
             url: "http://127.0.0.1:1".to_string(),
+            store_url: "http://127.0.0.1:1".to_string(),
             client_name: "desktop".to_string(),
             storage: Storage::Disk(root.path().to_path_buf()),
             models_dir: root.path().join("desktop").join("models"),

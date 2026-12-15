@@ -69,11 +69,10 @@ pub trait Service: Send + Sync {
     /// level matched again by name against the folders synced here and
     /// created at most once (a top-level one with the colour and icon from
     /// the file), waiting for each to sync; then each
-    /// [`ImportAccountStatus::Ready`] account's script is enabled and the
-    /// account installed as a new installation. Returns one outcome per
-    /// account, in order, going on past a failure: an account whose folder
-    /// couldn't be created, whose script couldn't be enabled (the user's
-    /// limit reached) or whose install was refused is
+    /// [`ImportAccountStatus::Ready`] account is installed as a new
+    /// installation. Returns one outcome per account, in order, going on
+    /// past a failure: an account whose folder couldn't be created or whose
+    /// install was refused (its script gone from the store...) is
     /// [`ImportOutcome::Failed`], the others are kept. Accounts
     /// [`ImportAccountStatus::MissingParameters`] get their folder only, for
     /// the caller to install once their parameters are filled in.
