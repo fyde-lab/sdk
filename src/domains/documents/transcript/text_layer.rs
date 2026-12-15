@@ -1,8 +1,8 @@
 //! A PDF page's own text layer, laid out like the page, through `hayro`'s
 //! interpreter (pure Rust): a [`Device`] records every glyph it's asked to
 //! draw (its Unicode text, position, size and advance) instead of drawing it,
-//! invisible text included (a scan's OCR layer), glyphs drawn off the page
-//! left out. Rebuilt after `pdf-ocr-core`'s `text_layer.rs`
+//! invisible text included (the layer a scanner's own OCR adds), glyphs drawn
+//! off the page left out. Rebuilt after `pdf-ocr-core`'s `text_layer.rs`
 //! (`paddleocr-vl-cli`, the POC `doc-ai-poc` used):
 //!
 //! 1. Reading frames: each glyph's baseline direction is snapped to a quarter
@@ -18,9 +18,7 @@
 //!    columns, the others left-aligned. Vertical gaps become blank lines (at
 //!    most 2), which `chunk.rs` reads as paragraph breaks.
 //!
-//! [`layout_boxes`] lays OCR'd lines out with the same grid, so a scan keeps
-//! its layout too. Only an adapter: [`PageText::is_usable`] measures the text
-//! layer, deciding what to do with a page is up to the caller.
+//! Only an adapter.
 
 use std::cmp::Ordering;
 use std::f64::consts::FRAC_PI_2;
@@ -66,79 +64,9 @@ const MIN_COLUMN_WIDTH: f64 = 0.2;
 /// Most blank lines a vertical gap becomes.
 const MAX_BLANK_LINES: usize = 2;
 
-/// A text layer with fewer letters and digits than this has no real content
-/// (a page number over a scan).
-const MIN_USABLE_LETTERS: usize = 20;
-
-/// A text layer with at least one glyph in this many mapping to no readable
-/// character is garbage (a font without a Unicode mapping).
-const MAX_UNREADABLE_RATIO: usize = 20;
-
-/// A page's text layer, and how much of it could be read.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PageText {
-    pub(crate) text: String,
-    /// Letters and digits in [`Self::text`].
-    pub(crate) letters: usize,
-    /// Glyphs drawn, spaces aside, readable or not.
-    pub(crate) glyphs: usize,
-    /// Glyphs mapping to no readable character, left out of the text.
-    pub(crate) unreadable: usize,
-}
-
-impl PageText {
-    /// Whether the text layer is the page's text: it has real content
-    /// (at least [`MIN_USABLE_LETTERS`] letters or digits) and fewer than
-    /// one glyph in [`MAX_UNREADABLE_RATIO`] is unreadable. A scan, or a
-    /// page whose fonts map to nothing, isn't.
-    pub(crate) fn is_usable(&self) -> bool {
-        self.letters >= MIN_USABLE_LETTERS && self.unreadable * MAX_UNREADABLE_RATIO < self.glyphs
-    }
-}
-
 /// The text layer of `page`, laid out as described in this module's docs.
-pub(super) fn page_text(page: &Page<'_>) -> PageText {
-    let collector = collect_glyphs(page);
-    let text = frames_text(collector.glyphs);
-    PageText {
-        letters: text.chars().filter(|c| c.is_alphanumeric()).count(),
-        text,
-        glyphs: collector.drawn,
-        unreadable: collector.unreadable,
-    }
-}
-
-/// A line of text an OCR engine found on a page image, in pixels from its
-/// top-left corner.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct TextBox {
-    pub(crate) text: String,
-    pub(crate) left: f64,
-    pub(crate) top: f64,
-    pub(crate) right: f64,
-    pub(crate) bottom: f64,
-}
-
-/// OCR'd lines laid out with the same grid as a text layer: each box is
-/// taken as one run of glyphs as tall as the box, its baseline at its
-/// bottom.
-pub(crate) fn layout_boxes(boxes: Vec<TextBox>) -> String {
-    let glyphs = boxes
-        .into_iter()
-        .filter_map(|text_box| {
-            let text = text_box.text.trim();
-            let size = text_box.bottom - text_box.top;
-            (!text.is_empty() && size > 0.0 && text_box.right > text_box.left).then(|| Glyph {
-                text: text.to_string(),
-                turn: 0,
-                x: text_box.left,
-                end: text_box.right,
-                baseline: text_box.bottom,
-                size,
-            })
-        })
-        .collect();
-    layout(glyphs)
+pub(super) fn page_text(page: &Page<'_>) -> String {
+    frames_text(collect_glyphs(page))
 }
 
 /// `glyphs`' text, each reading frame laid out on its own.
@@ -184,7 +112,7 @@ impl Glyph {
 }
 
 /// Runs `page` through `hayro`'s interpreter, recording its glyphs.
-fn collect_glyphs(page: &Page<'_>) -> Collector {
+fn collect_glyphs(page: &Page<'_>) -> Vec<Glyph> {
     let (width, height) = page.render_dimensions();
     let bounds = Rect::new(0.0, 0.0, f64::from(width), f64::from(height));
     let cache = InterpreterCache::new();
@@ -199,38 +127,23 @@ fn collect_glyphs(page: &Page<'_>) -> Collector {
     let mut collector = Collector {
         bounds,
         glyphs: Vec::new(),
-        drawn: 0,
-        unreadable: 0,
     };
     interpret_page(page, &mut context, &mut collector);
-    collector
+    collector.glyphs
 }
 
 struct Collector {
     /// The page, in the space glyphs are drawn in.
     bounds: Rect,
     glyphs: Vec<Glyph>,
-    /// Glyphs drawn, spaces aside, readable or not.
-    drawn: usize,
-    /// Glyphs left out for mapping to no readable character.
-    unreadable: usize,
 }
 
 impl<'a> Device<'a> for Collector {
     fn draw_glyph_run(&mut self, run: &GlyphRun<'_, 'a>, props: DrawProps<'a>, _: &DrawMode) {
         for positioned in run.glyphs() {
-            let text = match readable_text(positioned.as_unicode()) {
-                Readable::Text(text) => text,
-                Readable::Dropped => continue,
-                Readable::Unreadable => {
-                    self.drawn += 1;
-                    self.unreadable += 1;
-                    continue;
-                }
+            let Readable::Text(text) = readable_text(positioned.as_unicode()) else {
+                continue;
             };
-            if !text.chars().all(char::is_whitespace) {
-                self.drawn += 1;
-            }
             // Both in glyph space (`hayro` scales a Type 3 font's widths by
             // its font matrix).
             let advance = match &**positioned {
@@ -503,8 +416,7 @@ fn chunks(line: &Line) -> Vec<Chunk> {
 /// The grid's column width: the median width of the frame's letters and
 /// digits (punctuation is narrower, and a form's dot leaders would make the
 /// grid far too wide), but at least [`MIN_COLUMN_WIDTH`] of their median
-/// size; half that size if none has a width. An OCR'd line counts as one
-/// glyph, its width shared by its characters.
+/// size; half that size if none has a width.
 fn column_width(glyphs: &[Glyph]) -> f64 {
     let letters = || {
         glyphs
@@ -596,58 +508,6 @@ mod tests {
             readable_text(Some(BfString::String("é".into()))),
             Readable::Text("é".into())
         );
-    }
-
-    fn page_text_of(text: &str, unreadable: usize) -> PageText {
-        PageText {
-            text: text.to_string(),
-            letters: text.chars().filter(|c| c.is_alphanumeric()).count(),
-            glyphs: text.chars().filter(|c| !c.is_whitespace()).count() + unreadable,
-            unreadable,
-        }
-    }
-
-    #[test]
-    fn a_text_layer_is_usable_with_enough_readable_letters() {
-        assert!(page_text_of("Facture du 06/08/2022, montant 42 euros", 0).is_usable());
-        // A page number over a scan.
-        assert!(!page_text_of("Page 1 / 2", 0).is_usable());
-        // Mostly glyphs without a Unicode mapping.
-        assert!(!page_text_of("Facture du 06/08/2022, montant 42 euros", 20).is_usable());
-        assert!(page_text_of("Facture du 06/08/2022, montant 42 euros", 1).is_usable());
-    }
-
-    fn text_box(text: &str, left: f64, top: f64, right: f64, bottom: f64) -> TextBox {
-        TextBox {
-            text: text.to_string(),
-            left,
-            top,
-            right,
-            bottom,
-        }
-    }
-
-    #[test]
-    fn layout_boxes_lays_ocr_lines_out_like_a_text_layer() {
-        let boxes = vec![
-            // Out of order, as detection may return them.
-            text_box("Total", 100.0, 150.0, 150.0, 170.0),
-            text_box("Facture n 42", 100.0, 100.0, 220.0, 120.0),
-            text_box("125,00", 400.0, 151.0, 460.0, 171.0),
-            text_box("  ", 300.0, 100.0, 310.0, 120.0),
-        ];
-
-        let text = layout_boxes(boxes);
-        let lines: Vec<&str> = text.lines().collect();
-
-        assert_eq!(lines.len(), 2, "{text:?}");
-        assert_eq!(lines[0], "Facture n 42");
-        assert!(lines[1].starts_with("Total  ") && lines[1].ends_with("125,00"));
-    }
-
-    #[test]
-    fn layout_boxes_of_nothing_is_empty() {
-        assert_eq!(layout_boxes(Vec::new()), "");
     }
 
     /// An A4 page, in points.

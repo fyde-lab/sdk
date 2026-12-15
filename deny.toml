@@ -15,19 +15,6 @@ ignore = [
     # `lopdf` is a dev-dependency that only builds fixture PDFs in tests; it
     # never parses a PDF (`hayro` does). Out: bump `lopdf` past 0.39.
     { id = "RUSTSEC-2026-0187", reason = "dev-only lopdf builds test PDFs, never parses one" },
-    # `zip` 8.x comes from `oar-ocr` (pinned `=0.10.2`, `zip = "8.6"`), which
-    # only reads `.npz` entries with `ZipArchive::by_name` from the OCR model
-    # files `ModelStore::ensure` checked against a pinned SHA-256. It never
-    # calls `extract`/`ZipStreamReader`, and builds `zip` without its `aes` and
-    # legacy decoders. Out: an `oar-ocr` on `zip` 9 (bump `ort` with it).
-    { id = "RUSTSEC-2026-0367", reason = "oar-ocr never extracts; reads SHA-pinned model files only" },
-    { id = "RUSTSEC-2026-0368", reason = "oar-ocr never extracts; reads SHA-pinned model files only" },
-    { id = "RUSTSEC-2026-0369", reason = "oar-ocr never extracts; reads SHA-pinned model files only" },
-    { id = "RUSTSEC-2026-0429", reason = "oar-ocr never extracts; reads SHA-pinned model files only" },
-    { id = "RUSTSEC-2026-0545", reason = "zip is built without its aes feature; SHA-pinned model files only" },
-    { id = "RUSTSEC-2026-0546", reason = "oar-ocr never extracts; reads SHA-pinned model files only" },
-    { id = "RUSTSEC-2026-0547", reason = "zip is built without its legacy decoders; SHA-pinned model files only" },
-    { id = "RUSTSEC-2026-0548", reason = "oar-ocr never uses ZipStreamReader; SHA-pinned model files only" },
     # `crypto-bigint` 0.5 comes from `elliptic-curve` 0.13 under `opaque-ke` 4,
     # but `FydeCipherSuite` is Ristretto255 (`curve25519-dalek`), which doesn't
     # do its arithmetic with `crypto-bigint`. Out: `opaque-ke` on

@@ -459,13 +459,6 @@ pub(crate) fn init_embedder(models: Arc<ModelStore>) -> Arc<dyn embedder::Embedd
     Arc::new(embedder::OnnxEmbedder::new(models))
 }
 
-/// Initializes the OCR the documents [`Service`] reads uploads' scanned
-/// pages with, from the models `models` holds (fetched on its first use,
-/// unless [`start_model_loading`] already did).
-pub(crate) fn init_ocr(models: Arc<ModelStore>) -> Arc<dyn transcript::Ocr> {
-    Arc::new(transcript::OnnxOcr::new(models))
-}
-
 /// Initializes GLiNER, which the documents [`Service`] reads uploads'
 /// attributes with, from the models `models` holds: fetched and loaded on
 /// its first use (or [`AttributeModel::load`], as a scraper run's setup
@@ -488,16 +481,11 @@ pub(crate) use gliner::{ModelHold, SpanFinder as AttributeModel};
 pub(crate) use service::ModelLoading;
 
 /// Starts downloading (if needed) and loading in memory, in the background,
-/// the models `embedder` (see [`init_embedder`]) and `ocr` (see
-/// [`init_ocr`]) run, each on its own task so they're fetched in parallel.
-/// Not GLiNER: it's loaded when a scraper run sets up, or by the first
+/// the model `embedder` (see [`init_embedder`]) runs. Not GLiNER: it's loaded when a scraper run sets up, or by the first
 /// upload needing it (see [`init_span_finder`]). Dropping the returned
 /// [`ModelLoading`] stops whatever is still under way.
-pub(crate) fn start_model_loading(
-    embedder: Arc<dyn embedder::Embedder>,
-    ocr: Arc<dyn transcript::Ocr>,
-) -> ModelLoading {
-    service::start_model_loading(embedder, ocr)
+pub(crate) fn start_model_loading(embedder: Arc<dyn embedder::Embedder>) -> ModelLoading {
+    service::start_model_loading(embedder)
 }
 
 /// Initializes the [`Indexer`] the changelog consumer caches documents
@@ -554,9 +542,8 @@ pub(crate) fn start_bin_purge_job(
 /// [`crate::ClientConfig`]) for every event [`Service::start_sync`]
 /// consumes. Uploads and searches embed their text with `embedder` (see
 /// [`init_embedder`]), uploads leaving theirs in `cache` for `indexer`, and
-/// are classified with it; their scanned pages are read with `ocr` (see
-/// [`init_ocr`]), and their attributes extracted with `span_finder` (see
-/// [`init_span_finder`]).
+/// are classified with it, and their attributes extracted with
+/// `span_finder` (see [`init_span_finder`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn init(
     pool: SqlitePool,
@@ -566,7 +553,6 @@ pub(crate) fn init(
     embedder: Arc<dyn embedder::Embedder>,
     cache: Arc<dyn EmbeddingCache>,
     folders: Arc<dyn crate::domains::folders::Service>,
-    ocr: Arc<dyn transcript::Ocr>,
     span_finder: Arc<dyn AttributeModel>,
     on_document_change: Option<Arc<dyn Fn(ChangelogEvent) + Send + Sync>>,
 ) -> Arc<dyn Service> {
@@ -582,7 +568,6 @@ pub(crate) fn init(
         cache,
         classification::init(embedder),
         folders,
-        ocr,
         extraction::init(span_finder),
     ))
 }

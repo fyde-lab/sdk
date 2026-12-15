@@ -13,8 +13,8 @@ use whatlang::Lang;
 /// language, and detection time grows with the text.
 const SAMPLE_CHARS: usize = 8_000;
 
-/// Below this many letters there's too little text to tell (a scan whose OCR
-/// found a few words, a form of numbers and boxes).
+/// Below this many letters there's too little text to tell (a scan with a
+/// few words in its text layer, a form of numbers and boxes).
 const MIN_LETTERS: usize = 20;
 
 /// `whatlang`'s confidence (0–1) under which [`detect`] says `None`. 0.5

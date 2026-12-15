@@ -287,8 +287,8 @@ struct SearchResults {
 #[derive(Debug, Serialize, JsonSchema)]
 struct ReadResult {
     document: DocumentSummary,
-    /// This page of the document's text (as read from its PDF, OCR
-    /// included).
+    /// This page of the document's text (as read from its PDF's text
+    /// layer).
     text: String,
     /// Where this page starts in the whole text, in characters.
     offset: usize,
