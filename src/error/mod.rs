@@ -71,8 +71,8 @@ macro_rules! for_each_error_code {
             /// A downloaded model file didn't match its pinned size or
             /// SHA-256 checksum, so it was discarded.
             ModelCorrupted = 1202,
-            /// An on-device model couldn't be loaded: its file is unusable,
-            /// or the ONNX Runtime library is missing or incompatible.
+            /// An on-device model couldn't be loaded: its file or its
+            /// tokenizer is unusable.
             ModelLoadFailed = 1203,
             /// An on-device model's files are no longer served where this
             /// version of the SDK expects them: retrying won't help, only
@@ -458,8 +458,6 @@ pub(crate) enum ErrorKind {
     /// A model whose inputs or outputs aren't the ones its caller expects.
     #[error("unexpected model behaviour: {0}")]
     InvalidModel(String),
-    #[error("onnx runtime error: {0}")]
-    Onnx(#[from] ort::Error),
     /// `tract` failed to load or run a model (see `tools::tract`). Shown
     /// with its whole chain of causes: tract nests what it was doing.
     #[error("tract error: {0:#}")]
@@ -467,11 +465,6 @@ pub(crate) enum ErrorKind {
     /// Encoding an image in memory failed (a thumbnail's PNG).
     #[error("image encoding error: {0}")]
     ImageEncoding(#[source] image::ImageError),
-    /// Not an [`ort::Error`]: building one calls into the very runtime that
-    /// failed to load.
-    #[cfg(ort_load_dynamic)]
-    #[error("onnx runtime library error: {0}")]
-    OnnxRuntimeLoad(#[source] ort::LoadDynamicError),
     #[error("tokenizer error: {0}")]
     Tokenizer(#[source] tokenizers::Error),
     #[error("the local MCP server can't listen on port {port}: {source}")]
@@ -563,12 +556,9 @@ impl ErrorKind {
             ErrorKind::ModelDownloadStatus(_) => ErrorCode::ModelUnavailable,
             ErrorKind::ModelCorrupted(_) => ErrorCode::ModelCorrupted,
             ErrorKind::ModelNotDownloaded(_) => ErrorCode::ModelDownloadFailed,
-            ErrorKind::Onnx(_)
-            | ErrorKind::Tract(_)
-            | ErrorKind::Tokenizer(_)
-            | ErrorKind::InvalidModel(_) => ErrorCode::ModelLoadFailed,
-            #[cfg(ort_load_dynamic)]
-            ErrorKind::OnnxRuntimeLoad(_) => ErrorCode::ModelLoadFailed,
+            ErrorKind::Tract(_) | ErrorKind::Tokenizer(_) | ErrorKind::InvalidModel(_) => {
+                ErrorCode::ModelLoadFailed
+            }
         }
     }
 }
@@ -756,7 +746,6 @@ impl_from_source!(
     rmp_serde::encode::Error,
     rmp_serde::decode::Error,
     tokio::task::JoinError,
-    ort::Error,
 );
 
 pub type Result<T> = std::result::Result<T, Error>;

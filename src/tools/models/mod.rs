@@ -1,4 +1,4 @@
-//! The on-device model files the SDK can run (see `tools::onnx`), each pinned
+//! The on-device model files the SDK can run (see `tools::tract`), each pinned
 //! to a fixed upstream revision, size and SHA-256, and [`ModelStore`], which
 //! downloads them into `ClientConfig::models_dir`.
 //!
