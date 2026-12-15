@@ -1,13 +1,15 @@
 use std::sync::Arc;
 
-use mlua::{Function, Lua, Table, Value};
+use std::collections::BTreeMap;
+
+use mlua::{Function, Lua, LuaSerdeExt as _, Table, Value};
 use tokio::runtime::Handle;
 use uuid::Uuid;
 
 use crate::ErrorCode;
 
 use super::super::stop::StopSignal;
-use crate::domains::documents::{Service as DocumentsService, UploadRequest};
+use crate::domains::documents::{Attribute, Service as DocumentsService, UploadRequest};
 
 /// `fyde.save_document(name, content, [fields])`: uploads `content` (raw
 /// bytes, as returned by `fyde.http.download`'s `body`) directly through the
@@ -18,13 +20,14 @@ use crate::domains::documents::{Service as DocumentsService, UploadRequest};
 /// only extension `upload` currently accepts); it's otherwise just a hint,
 /// not the uploaded document's real identity (that's the id `upload`
 /// returns) but it is its original name. The optional `fields` table lets a
-/// script propose the name to show instead (`name`). Everything else (its
-/// type, folder and attributes) is derived from the document, within
-/// `folder_id` if it's set (the one the user picked when installing the
-/// script: see [`UploadRequest::within_folder_id`]): any other key is
-/// ignored. Its attributes are read from its text before it's uploaded
-/// (see [`DocumentsService::upload`]), with the model the run started
-/// loading alongside the script. A
+/// script propose the name to show instead (`name`) and set the document's
+/// attributes (`attributes`, keyed by name, each value tagged with its type
+/// as it's serialized: `{ type = "date", value = "2026-01-31" }`,
+/// `{ type = "amount", value = { minor_units = 215050, currency = "EUR" } }`):
+/// one the account's definitions refuse fails the call. Everything else
+/// (its type and folder) is derived from the document, within `folder_id`
+/// if it's set (the one the user picked when installing the script: see
+/// [`UploadRequest::within_folder_id`]): any other key is ignored. A
 /// document whose content is already saved locally is silently skipped, not
 /// an error, so re-running a scraper doesn't fail on what it already
 /// fetched. `on_saved` is called for each document actually saved.
@@ -40,7 +43,7 @@ pub(super) fn save_document_fn(
     let scraper_name = scraper_name.to_string();
 
     lua.create_function(
-        move |_, (name, content, fields): (String, Value, Option<Table>)| {
+        move |lua, (name, content, fields): (String, Value, Option<Table>)| {
             let bytes = match &content {
                 Value::String(s) => s.as_bytes(),
                 other => {
@@ -55,7 +58,7 @@ pub(super) fn save_document_fn(
             let mut request = UploadRequest::from_raw(sanitize_path_segment(leaf), bytes.to_vec());
             request.within_folder_id = folder_id;
             if let Some(fields) = fields {
-                apply_upload_fields(&mut request, &fields)?;
+                apply_upload_fields(lua, &mut request, &fields)?;
             }
 
             // Stopping gives up on an upload under way: it may wait minutes
@@ -94,11 +97,20 @@ pub(super) fn save_document_fn(
     )
 }
 
-/// Applies the name a script proposed in `fyde.save_document`'s third
-/// argument onto `request`, if it did.
-fn apply_upload_fields(request: &mut UploadRequest, fields: &Table) -> mlua::Result<()> {
+/// Applies the name and attributes a script gave in `fyde.save_document`'s
+/// third argument onto `request`, if it did.
+fn apply_upload_fields(lua: &Lua, request: &mut UploadRequest, fields: &Table) -> mlua::Result<()> {
     if let Some(name) = fields.get::<Option<String>>("name")? {
         request.name = Some(name);
+    }
+    if let Some(attributes) = fields.get::<Option<Table>>("attributes")? {
+        request.attributes = lua
+            .from_value::<BTreeMap<String, Attribute>>(Value::Table(attributes))
+            .map_err(|err| {
+                mlua::Error::external(format!(
+                    "fyde.save_document's attributes must map names to {{ type = ..., value = ... }}: {err}"
+                ))
+            })?;
     }
 
     Ok(())
@@ -212,7 +224,7 @@ mod tests {
     }
 
     #[test]
-    fn save_document_applies_the_proposed_name_and_ignores_any_other_field() {
+    fn save_document_applies_the_proposed_name_and_attributes_and_ignores_any_other_field() {
         let id = Uuid::now_v7();
         let mut documents = MockDocumentsService::new();
         documents
@@ -221,6 +233,16 @@ mod tests {
                 *request
                     == UploadRequest {
                         name: Some("January payslip".to_string()),
+                        attributes: BTreeMap::from([
+                            ("net_pay".to_string(), Attribute::Float(2150.5)),
+                            (
+                                "gross_pay".to_string(),
+                                Attribute::Amount {
+                                    minor_units: 280_000,
+                                    currency: "EUR".to_string(),
+                                },
+                            ),
+                        ]),
                         ..UploadRequest::from_raw("january.pdf", b"the pdf content".to_vec())
                     }
             })
@@ -247,11 +269,43 @@ mod tests {
                 type = "payslip",
                 category = "work",
                 subcategory = "payslips",
-                attributes = { net_pay = { type = "float", value = 2150.5 } },
+                attributes = {
+                    net_pay = { type = "float", value = 2150.5 },
+                    gross_pay = { type = "amount", value = { minor_units = 280000, currency = "EUR" } },
+                },
             })"#,
         )
         .exec()
         .unwrap();
+    }
+
+    #[test]
+    fn save_document_fails_on_attributes_not_tagged_with_their_type() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let lua = Lua::new();
+        // `MockDocumentsService` panics on any call: nothing is uploaded.
+        let f = save_document_fn(
+            &lua,
+            Arc::new(MockDocumentsService::new()),
+            "didaxis",
+            None,
+            None,
+            runtime.handle().clone(),
+            StopSignal::new(),
+        )
+        .unwrap();
+        lua.globals().set("save_document", f).unwrap();
+
+        let err = lua
+            .load(
+                r#"save_document("january.pdf", "the pdf content", {
+                    attributes = { net_pay = 2150.5 },
+                })"#,
+            )
+            .exec()
+            .unwrap_err();
+
+        assert!(err.to_string().contains("attributes"), "{err}");
     }
 
     #[test]

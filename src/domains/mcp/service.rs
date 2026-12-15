@@ -399,6 +399,7 @@ impl Tools for VaultTools {
                 name: input.name,
                 folder_id: input.folder_id,
                 within_folder_id: None,
+                attributes: Default::default(),
             })
             .await
             .context("failed to upload the document")
@@ -1281,6 +1282,7 @@ mod tests {
                 name: Some("Tax notice".into()),
                 folder_id: None,
                 within_folder_id: None,
+                attributes: Default::default(),
             }))
             .times(1)
             .return_once(move |_| Ok(id));

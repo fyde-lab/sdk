@@ -362,9 +362,9 @@ pub enum UploadSource {
 /// Parameters for [`super::Service::upload`]: where to read the document's
 /// content from (its file name becomes the document's `original_name`),
 /// the name to give it, if not that one, and the folder to file it in (or
-/// within), if not the one it's guessed to belong in. Everything else (its
-/// type) is derived from the document itself.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// within), if not the one it's guessed to belong in, and the attributes it
+/// carries. Everything else (its type) is derived from the document itself.
+#[derive(Debug, Clone, PartialEq)]
 pub struct UploadRequest {
     pub source: UploadSource,
     pub name: Option<String>,
@@ -380,6 +380,12 @@ pub struct UploadRequest {
     /// synced here (deleted since, say) is ignored: the folder is then
     /// guessed across the whole vault, as without it.
     pub within_folder_id: Option<Uuid>,
+    /// The attributes the document carries (see [`Metadata::attributes`]),
+    /// as its uploader knows them (a script reading them off the site it
+    /// fetched the document from, say): checked against the account's
+    /// definitions like any metadata update, an invalid one failing the
+    /// upload.
+    pub attributes: BTreeMap<String, Attribute>,
 }
 
 impl UploadRequest {
@@ -390,6 +396,7 @@ impl UploadRequest {
             name: None,
             folder_id: None,
             within_folder_id: None,
+            attributes: BTreeMap::new(),
         }
     }
 
@@ -404,6 +411,7 @@ impl UploadRequest {
             name: None,
             folder_id: None,
             within_folder_id: None,
+            attributes: BTreeMap::new(),
         }
     }
 }

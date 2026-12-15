@@ -733,8 +733,9 @@ impl<S: Storage> Service for DocumentsClient<S> {
             metadata.name = name;
         }
         // Checked with the rest of the metadata, so a folder not synced here
-        // fails before embedding.
+        // or an invalid attribute fails before embedding.
         metadata.folder_id = request.folder_id;
+        metadata.attributes = request.attributes;
 
         self.check_metadata(&metadata)
             .instrument(tracing::debug_span!("check_metadata"))
@@ -774,10 +775,14 @@ impl<S: Storage> Service for DocumentsClient<S> {
         // Once typed, since what's looked for depends on the type, and
         // before the event is published, which carries them to every
         // device with the document.
-        metadata.attributes = self
+        // Never over one the uploader gave.
+        let extracted = self
             .extract_attributes(&metadata)
             .instrument(tracing::debug_span!("extract_attributes"))
             .await;
+        for (name, value) in extracted {
+            metadata.attributes.entry(name).or_insert(value);
+        }
 
         let cached = embeddings.as_ref().map(|embeddings| {
             self.cache.put(embeddings.clone());
@@ -2660,6 +2665,7 @@ mod tests {
             name: Some("overridden.pdf".to_string()),
             folder_id: None,
             within_folder_id: None,
+            attributes: BTreeMap::new(),
         };
 
         client.upload(request).await.unwrap();
@@ -6700,6 +6706,55 @@ mod tests {
             .unwrap();
 
         assert_eq!(published_metadata(&changelog).attributes, net_pay());
+    }
+
+    #[tokio::test]
+    async fn upload_publishes_the_attributes_given_checked_over_those_read() {
+        let given = net_pay();
+        let mut read = BTreeMap::from([(
+            "net_pay".to_string(),
+            Attribute::Amount {
+                minor_units: 1,
+                currency: "EUR".to_string(),
+            },
+        )]);
+        read.insert(
+            "employer".to_string(),
+            Attribute::String("ACME".to_string()),
+        );
+        let mut extractor = MockExtractionService::new();
+        extractor
+            .expect_extract()
+            .times(1)
+            .returning(move |_, _, _| Ok(read.clone()));
+        let mut attributes = MockAttributesService::new();
+        attributes
+            .expect_check()
+            .withf(|attributes| *attributes == net_pay())
+            .times(1)
+            .returning(|_| Ok(()));
+        attributes
+            .expect_retain_valid()
+            .times(1)
+            .returning(|attributes| Ok(attributes));
+        let changelog = Arc::new(RecordingChangelog::default());
+        let client = client_extracting_with(
+            changelog.clone(),
+            Some(DocumentType::Payslip),
+            extractor,
+            attributes,
+        );
+        let mut request = UploadRequest::from_raw("a.pdf", build_pdf("Net a payer : 1 950,40 EUR"));
+        request.attributes = given;
+
+        client.upload(request).await.unwrap();
+
+        let mut expected = net_pay();
+        expected.insert(
+            "employer".to_string(),
+            Attribute::String("ACME".to_string()),
+        );
+        assert_eq!(published_metadata(&changelog).attributes, expected);
     }
 
     #[tokio::test]
