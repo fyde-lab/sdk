@@ -4,7 +4,7 @@
 //!
 //! The server keeps no definition at all. The defaults, shared by every
 //! user, are compiled in (`defaults.rs`, [`default_attributes`]): the one
-//! source clients list, and extraction finds values for. The user's own
+//! source clients list, and scripts set values for. The user's own
 //! definitions are published as encrypted changelog events
 //! (`AttributeDefined`/`AttributeRemoved`, about a `subject_id` derived
 //! from the attribute's name), which the changelog's consume job applies to
@@ -22,8 +22,6 @@ pub use defaults::default_attributes;
 #[cfg(test)]
 pub(crate) use models::FakeAttributeDefinition;
 pub use models::{Attribute, AttributeDefinition, AttributeType, SetAttributeRequest};
-#[cfg(test)]
-pub(crate) use service::check_values;
 #[cfg(test)]
 pub(crate) use storage::MockStorage;
 pub(crate) use storage::Storage;
@@ -79,17 +77,6 @@ pub trait Service: Send + Sync {
     /// [`Self::list`]'s — expects. An attribute nothing defines is accepted
     /// as is. Only lists definitions when there's an attribute to check.
     async fn check(&self, attributes: &BTreeMap<String, Attribute>) -> Result<()>;
-
-    /// The attributes among `attributes` that [`Self::check`] would accept
-    /// one by one, the others dropped (past the 64 a document can carry,
-    /// the last by name): for values read off a document rather than set by
-    /// its user, where one bad value shouldn't cost the others. Fails only
-    /// if the definitions can't be listed, which it only does when an
-    /// attribute is valid on its own.
-    async fn retain_valid(
-        &self,
-        attributes: BTreeMap<String, Attribute>,
-    ) -> Result<BTreeMap<String, Attribute>>;
 }
 
 /// Initializes the attributes [`Service`] over the local database `pool`

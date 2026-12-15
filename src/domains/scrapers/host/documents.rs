@@ -62,7 +62,7 @@ pub(super) fn save_document_fn(
             }
 
             // Stopping gives up on an upload under way: it may wait minutes
-            // for the embedding or GLiNER model's download. One given up on while
+            // for the embedding model's download. One given up on while
             // publishing may still have been published.
             //
             // A scraper re-run typically finds documents it already saved:

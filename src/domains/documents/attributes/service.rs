@@ -154,32 +154,6 @@ impl<S: Storage> Service for AttributesClient<S> {
             .context("failed to list the attribute definitions to check attributes against")?;
         check_against_definitions(attributes, &definitions)
     }
-
-    async fn retain_valid(
-        &self,
-        mut attributes: BTreeMap<String, Attribute>,
-    ) -> Result<BTreeMap<String, Attribute>> {
-        attributes.retain(|name, attribute| {
-            check_attribute_name(name).is_ok() && check_attribute_value(name, attribute).is_ok()
-        });
-        if attributes.is_empty() {
-            return Ok(attributes);
-        }
-
-        let definitions = self
-            .list()
-            .await
-            .context("failed to list the attribute definitions to check attributes against")?;
-        attributes.retain(|name, attribute| {
-            check_against_definition(name, attribute, &definitions).is_ok()
-        });
-        // Only once every invalid one is gone, so one dropped for its
-        // definition leaves room for a valid one after it.
-        while attributes.len() > MAX_ATTRIBUTES {
-            attributes.pop_last();
-        }
-        Ok(attributes)
-    }
 }
 
 /// Rejects an attribute whose type isn't the one its definition, if any,
@@ -688,102 +662,6 @@ mod tests {
             .check(&BTreeMap::new())
             .await
             .unwrap();
-    }
-
-    #[tokio::test]
-    async fn retain_valid_drops_each_invalid_attribute_and_keeps_the_others() {
-        let (client, _) = client(storing(vec![warranty_end()]));
-        let attributes = BTreeMap::from([
-            // Not the type its default definition expects.
-            ("net_pay".to_string(), Attribute::Float(2150.5)),
-            // Not the type the user's definition expects.
-            ("warranty_end".to_string(), Attribute::Integer(2028)),
-            // Invalid on its own.
-            ("Net Pay".to_string(), amount()),
-            (
-                "issued_on".to_string(),
-                Attribute::Date("2026-02-30".into()),
-            ),
-            ("gross_pay".to_string(), amount()),
-            ("issuer".to_string(), Attribute::String("Exemple".into())),
-        ]);
-
-        let valid = client.retain_valid(attributes).await.unwrap();
-
-        assert_eq!(
-            valid,
-            BTreeMap::from([
-                ("gross_pay".to_string(), amount()),
-                ("issuer".to_string(), Attribute::String("Exemple".into())),
-            ])
-        );
-    }
-
-    #[tokio::test]
-    async fn retain_valid_keeps_no_more_attributes_than_a_document_can_carry() {
-        let (client, _) = client(storing(Vec::new()));
-        let attributes: BTreeMap<String, Attribute> = (0..=MAX_ATTRIBUTES)
-            .map(|i| (format!("attribute_{i:03}"), Attribute::Integer(1)))
-            .collect();
-
-        let valid = client.retain_valid(attributes).await.unwrap();
-
-        assert_eq!(valid.len(), MAX_ATTRIBUTES);
-        check_values(&valid).unwrap();
-    }
-
-    #[tokio::test]
-    async fn retain_valid_caps_the_attributes_only_after_dropping_the_invalid_ones() {
-        // `attribute_000` is defined as an amount, so its integer is
-        // dropped, which leaves room for `attribute_064`.
-        let (client, _) = client(storing(vec![
-            FakeAttributeDefinition::new()
-                .with_name("attribute_000")
-                .with_type(AttributeType::Amount)
-                .build(),
-        ]));
-        let attributes: BTreeMap<String, Attribute> = (0..=MAX_ATTRIBUTES)
-            .map(|i| (format!("attribute_{i:03}"), Attribute::Integer(1)))
-            .collect();
-
-        let valid = client.retain_valid(attributes).await.unwrap();
-
-        assert_eq!(valid.len(), MAX_ATTRIBUTES);
-        assert!(!valid.contains_key("attribute_000"));
-        assert!(valid.contains_key(&format!("attribute_{MAX_ATTRIBUTES:03}")));
-    }
-
-    #[tokio::test]
-    async fn retain_valid_never_reads_definitions_without_a_valid_attribute() {
-        // No `expect_list_custom()`: storage must never be read.
-        let (client, _) = client(MockStorage::new());
-
-        assert!(
-            client
-                .retain_valid(BTreeMap::new())
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        let invalid = BTreeMap::from([("Net Pay".to_string(), amount())]);
-        assert!(client.retain_valid(invalid).await.unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn retain_valid_fails_with_context_when_definitions_cant_be_listed() {
-        let mut storage = MockStorage::new();
-        storage
-            .expect_list_custom()
-            .times(1)
-            .return_once(|| Err(ErrorKind::InvalidAttribute("unreadable".into()).into()));
-
-        let err = client(storage)
-            .0
-            .retain_valid(BTreeMap::from([("gross_pay".to_string(), amount())]))
-            .await
-            .unwrap_err();
-
-        assert!(err.has_context());
     }
 
     #[tokio::test]

@@ -16,11 +16,10 @@ use crate::domains::changelog::{
 };
 use crate::domains::folders::{Folder, Service as FoldersService};
 
-use super::attributes::{Attribute, Service as AttributesService};
+use super::attributes::Service as AttributesService;
 use super::chunk;
 use super::classification::{Classification, FiledDocument, Service as ClassificationService};
 use super::embedder::Embedder;
-use super::extraction::Service as ExtractionService;
 use super::language;
 use super::storage::{FacetField, Storage, StoredThumbnail, UNFILED};
 use super::thumbnail;
@@ -89,8 +88,6 @@ pub(super) struct DocumentsClient<S: Storage> {
     classifier: Arc<dyn ClassificationService>,
     /// The folders documents are filed in.
     folders: Arc<dyn FoldersService>,
-    /// What reads uploads' attributes.
-    extractor: Arc<dyn ExtractionService>,
     /// When embedding an upload last failed (see [`UPLOAD_EMBED_RETRY_AFTER`]).
     embed_failed_at: Mutex<Option<tokio::time::Instant>>,
     /// The id of each upload under way, or published but not cached here yet,
@@ -104,7 +101,7 @@ pub(super) struct DocumentsClient<S: Storage> {
 /// duplicates), which during a long replay can take minutes. Without it the
 /// same content saved again meanwhile (a scraper re-run, a document two
 /// accounts share, a script finding it twice) is transcribed, embedded,
-/// classified and read by GLiNER again, all to be skipped once consumed.
+/// classified again, all to be skipped once consumed.
 /// Plaintext-derived (a content hash), so in memory only, and cleared when
 /// sync stops (on logout) and starts again.
 type UploadsInFlight = Arc<Mutex<HashMap<String, Uuid>>>;
@@ -189,8 +186,7 @@ impl<S: Storage> DocumentsClient<S> {
     /// documents through, `embedder` to embed uploads' and searches' text,
     /// `cache` to hand uploads' embeddings over to `indexer`, `classifier`
     /// to classify uploads, `folders` to check the folders documents are
-    /// moved to and count documents per folder, and `extractor` to read
-    /// uploads' attributes.
+    /// moved to and count documents per folder.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         storage: S,
@@ -202,7 +198,6 @@ impl<S: Storage> DocumentsClient<S> {
         cache: Arc<dyn EmbeddingCache>,
         classifier: Arc<dyn ClassificationService>,
         folders: Arc<dyn FoldersService>,
-        extractor: Arc<dyn ExtractionService>,
     ) -> Self {
         Self {
             storage,
@@ -214,7 +209,6 @@ impl<S: Storage> DocumentsClient<S> {
             cache,
             classifier,
             folders,
-            extractor,
             embed_failed_at: Mutex::new(None),
             uploads_in_flight: UploadsInFlight::default(),
         }
@@ -332,58 +326,6 @@ impl<S: Storage> DocumentsClient<S> {
                     metadata.id
                 );
                 None
-            }
-        }
-    }
-
-    /// The attributes read from an upload's text, given its type (see
-    /// [`ExtractionService::extract`]), each kept only if valid against the
-    /// account's definitions (see [`AttributesService::retain_valid`]).
-    /// None if reading or checking them fails: the document is then
-    /// published without attributes rather than not at all.
-    async fn extract_attributes(&self, metadata: &Metadata) -> BTreeMap<String, Attribute> {
-        let found = match self
-            .extractor
-            .extract(
-                &metadata.transcript,
-                metadata.r#type,
-                metadata.language.clone(),
-            )
-            .await
-        {
-            Ok(found) => found,
-            Err(err) => {
-                tracing::warn!(
-                    code = ?err.code(),
-                    "failed to read the attributes of document {}, publishing it without: {err}",
-                    metadata.id
-                );
-                return BTreeMap::new();
-            }
-        };
-        if found.is_empty() {
-            return found;
-        }
-
-        let read = found.len();
-        match self.attributes.retain_valid(found).await {
-            Ok(valid) => {
-                if valid.len() < read {
-                    tracing::info!(
-                        "dropped {} invalid attributes read from document {}",
-                        read - valid.len(),
-                        metadata.id
-                    );
-                }
-                valid
-            }
-            Err(err) => {
-                tracing::warn!(
-                    code = ?err.code(),
-                    "failed to check the attributes read from document {}, publishing it without: {err}",
-                    metadata.id
-                );
-                BTreeMap::new()
             }
         }
     }
@@ -770,18 +712,6 @@ impl<S: Storage> Service for DocumentsClient<S> {
             self.classify_upload(&mut metadata, &embeddings.embeddings, &filing)
                 .instrument(tracing::debug_span!("classify_document"))
                 .await;
-        }
-
-        // Once typed, since what's looked for depends on the type, and
-        // before the event is published, which carries them to every
-        // device with the document.
-        // Never over one the uploader gave.
-        let extracted = self
-            .extract_attributes(&metadata)
-            .instrument(tracing::debug_span!("extract_attributes"))
-            .await;
-        for (name, value) in extracted {
-            metadata.attributes.entry(name).or_insert(value);
         }
 
         let cached = embeddings.as_ref().map(|embeddings| {
@@ -2041,7 +1971,6 @@ mod tests {
         Classification, FakeClassification, MockService as MockClassificationService,
     };
     use super::super::embedder::MockEmbedder;
-    use super::super::extraction::MockService as MockExtractionService;
     use super::super::models::{FakeCachedEmbeddings, FakeChunkEmbedding, FakeDocumentEmbeddings};
     use super::super::storage::MockStorage;
     use super::super::transcript::tests::{build_pdf, build_pdf_from, text_at};
@@ -2083,15 +2012,6 @@ mod tests {
             .expect_embed_passages()
             .returning(|_| Err(ErrorKind::ModelDownloadStatus(503).into()));
         Arc::new(embedder)
-    }
-
-    /// An extractor finding no attribute in any upload.
-    fn finding_no_attributes() -> Arc<dyn ExtractionService> {
-        let mut extractor = MockExtractionService::new();
-        extractor
-            .expect_extract()
-            .returning(|_, _, _| Ok(BTreeMap::new()));
-        Arc::new(extractor)
     }
 
     fn unused_classifier() -> Arc<dyn ClassificationService> {
@@ -2154,7 +2074,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            finding_no_attributes(),
         );
 
         let err = client
@@ -2307,7 +2226,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            finding_no_attributes(),
         );
 
         let id = client
@@ -2361,7 +2279,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            finding_no_attributes(),
         );
 
         let err = client
@@ -2387,23 +2304,11 @@ mod tests {
         storage
     }
 
-    /// An extractor expected to read exactly `times` uploads, finding no
-    /// attribute: each is a GLiNER run.
-    fn extracting(times: usize) -> Arc<dyn ExtractionService> {
-        let mut extractor = MockExtractionService::new();
-        extractor
-            .expect_extract()
-            .times(times)
-            .returning(|_, _, _| Ok(BTreeMap::new()));
-        Arc::new(extractor)
-    }
-
     /// A client uploading through `storage` and `changelog`, without the
-    /// embedding model, reading attributes with `extractor`.
+    /// embedding model.
     fn uploading_client(
         storage: MockStorage,
         changelog: Arc<RecordingChangelog>,
-        extractor: Arc<dyn ExtractionService>,
     ) -> DocumentsClient<MockStorage> {
         DocumentsClient::new(
             storage,
@@ -2415,7 +2320,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            extractor,
         )
     }
 
@@ -2423,7 +2327,7 @@ mod tests {
     async fn upload_refuses_content_published_but_not_synced_yet_without_reading_it_again() {
         let pdf = build_pdf("Montant : 42 €");
         let changelog = Arc::new(RecordingChangelog::default());
-        let client = uploading_client(storage_for_new_uploads(2), changelog.clone(), extracting(1));
+        let client = uploading_client(storage_for_new_uploads(2), changelog.clone());
 
         let id = client
             .upload(UploadRequest::from_raw("a.pdf", pdf.clone()))
@@ -2449,7 +2353,7 @@ mod tests {
             hang_send: Some(reached.clone()),
             ..Default::default()
         });
-        let client = uploading_client(storage_for_new_uploads(2), changelog.clone(), extracting(1));
+        let client = uploading_client(storage_for_new_uploads(2), changelog.clone());
 
         let first = client.upload(UploadRequest::from_raw("a.pdf", pdf.clone()));
         tokio::pin!(first);
@@ -2476,7 +2380,7 @@ mod tests {
             fail_send: true,
             ..Default::default()
         });
-        let client = uploading_client(storage_for_new_uploads(2), changelog.clone(), extracting(2));
+        let client = uploading_client(storage_for_new_uploads(2), changelog.clone());
 
         for name in ["a.pdf", "again.pdf"] {
             let err = client
@@ -2496,7 +2400,7 @@ mod tests {
             hang_send: Some(reached.clone()),
             ..Default::default()
         });
-        let client = uploading_client(storage_for_new_uploads(2), changelog.clone(), extracting(2));
+        let client = uploading_client(storage_for_new_uploads(2), changelog.clone());
 
         for name in ["a.pdf", "again.pdf"] {
             // Dropped once it's publishing, as a stopped run does.
@@ -2515,7 +2419,7 @@ mod tests {
         let pdf = build_pdf("Montant : 42 €");
         let changelog = Arc::new(RecordingChangelog::default());
         // Storage never finds it: deleted since it was cached, say.
-        let client = uploading_client(storage_for_new_uploads(3), changelog.clone(), extracting(2));
+        let client = uploading_client(storage_for_new_uploads(3), changelog.clone());
         client.start_sync().await.unwrap();
 
         let id = client
@@ -2546,7 +2450,7 @@ mod tests {
     async fn start_sync_forgets_the_uploads_in_flight() {
         let pdf = build_pdf("Montant : 42 €");
         let changelog = Arc::new(RecordingChangelog::default());
-        let client = uploading_client(storage_for_new_uploads(2), changelog.clone(), extracting(2));
+        let client = uploading_client(storage_for_new_uploads(2), changelog.clone());
 
         client
             .upload(UploadRequest::from_raw("a.pdf", pdf.clone()))
@@ -2566,7 +2470,7 @@ mod tests {
     async fn stop_sync_forgets_the_uploads_in_flight() {
         let pdf = build_pdf("Montant : 42 €");
         let changelog = Arc::new(RecordingChangelog::default());
-        let client = uploading_client(storage_for_new_uploads(2), changelog.clone(), extracting(2));
+        let client = uploading_client(storage_for_new_uploads(2), changelog.clone());
 
         client
             .upload(UploadRequest::from_raw("a.pdf", pdf.clone()))
@@ -2595,7 +2499,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            finding_no_attributes(),
         );
 
         let result = client.upload(UploadRequest::from_path(file.path())).await;
@@ -2618,7 +2521,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            finding_no_attributes(),
         );
 
         let err = client
@@ -2654,7 +2556,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            finding_no_attributes(),
         );
 
         let request = UploadRequest {
@@ -2688,7 +2589,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            finding_no_attributes(),
         );
         let metadata = super::super::FakeMetadata::new()
             .with_attributes([("price".to_string(), Attribute::Integer(1))])
@@ -2866,7 +2766,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            finding_no_attributes(),
         );
         let metadata = super::super::FakeMetadata::new().with_folder(None).build();
 
@@ -2889,7 +2788,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             folders_listing(vec![FakeFolder::new().build()]),
-            finding_no_attributes(),
         );
         let metadata = super::super::FakeMetadata::new()
             .with_folder(Uuid::now_v7())
@@ -2924,7 +2822,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             folders_listing(folders),
-            finding_no_attributes(),
         )
     }
 
@@ -3015,7 +2912,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            finding_no_attributes(),
         );
 
         let err = client
@@ -3066,7 +2962,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            finding_no_attributes(),
         );
 
         assert_eq!(client.get(id).await.unwrap(), Some(document));
@@ -3097,7 +2992,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            finding_no_attributes(),
         );
 
         let page = client.list(1, 2).await.unwrap();
@@ -3145,7 +3039,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            finding_no_attributes(),
         );
 
         let documents = client
@@ -3181,7 +3074,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            finding_no_attributes(),
         );
 
         client.search(SearchQuery::new(" - ", 0, 10)).await.unwrap();
@@ -3209,7 +3101,6 @@ mod tests {
                 unused_cache(),
                 unused_classifier(),
                 no_folders(),
-                finding_no_attributes(),
             );
 
             let err = client.search(query.clone()).await.unwrap_err();
@@ -3317,7 +3208,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             folders_listing(vec![folder.clone()]),
-            finding_no_attributes(),
         );
 
         let facets = client.search_facets(" facture ", &filters).await.unwrap();
@@ -3352,7 +3242,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            finding_no_attributes(),
         );
 
         let err = client
@@ -3449,7 +3338,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            finding_no_attributes(),
         );
 
         let err = client
@@ -3562,7 +3450,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            finding_no_attributes(),
         )
     }
 
@@ -4043,7 +3930,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             folders_listing(vec![folder.clone()]),
-            finding_no_attributes(),
         )
         .search_facets(" impôts ", &filters)
         .await
@@ -4118,7 +4004,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            finding_no_attributes(),
         );
 
         client.start_sync().await.unwrap();
@@ -4144,7 +4029,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            finding_no_attributes(),
         );
 
         client.start_sync().await.unwrap();
@@ -4163,7 +4047,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            finding_no_attributes(),
         );
 
         client.stop_sync();
@@ -4198,7 +4081,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            finding_no_attributes(),
         )
     }
 
@@ -4279,7 +4161,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            finding_no_attributes(),
         )
     }
 
@@ -4954,7 +4835,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            finding_no_attributes(),
         );
 
         assert_eq!(
@@ -5170,7 +5050,6 @@ mod tests {
             Arc::new(cache),
             classifier_returning(Classification::default(), 1),
             no_folders(),
-            finding_no_attributes(),
         );
 
         let id = client
@@ -5214,7 +5093,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            finding_no_attributes(),
         );
 
         let id = client
@@ -5242,7 +5120,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            finding_no_attributes(),
         );
 
         client
@@ -5277,7 +5154,6 @@ mod tests {
             Arc::new(cache),
             classifier_returning(Classification::default(), 1),
             no_folders(),
-            finding_no_attributes(),
         );
 
         let err = client
@@ -5319,7 +5195,6 @@ mod tests {
             Arc::new(cache),
             classifier_returning(Classification::default(), 1),
             no_folders(),
-            finding_no_attributes(),
         );
 
         let upload = client.upload(UploadRequest::from_raw(
@@ -5373,7 +5248,6 @@ mod tests {
             Arc::new(cache),
             classifier_returning(Classification::default(), 1),
             no_folders(),
-            finding_no_attributes(),
         );
         let upload = |text| client.upload(UploadRequest::from_raw("a.pdf", build_pdf(text)));
 
@@ -5436,7 +5310,6 @@ mod tests {
             Arc::new(cache),
             classifier,
             folders_listing(folders),
-            finding_no_attributes(),
         )
     }
 
@@ -5751,7 +5624,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             folders_listing(tree.all.clone()),
-            finding_no_attributes(),
         );
 
         client.upload(upload_within(tree.chosen.id)).await.unwrap();
@@ -5907,7 +5779,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             folders_listing(vec![FakeFolder::new().build()]),
-            finding_no_attributes(),
         );
 
         let mut request = UploadRequest::from_raw("a.pdf", build_pdf("Montant : 42 €"));
@@ -5983,7 +5854,6 @@ mod tests {
             Arc::new(cache),
             classifier_returning(Classification::default(), 1),
             no_folders(),
-            finding_no_attributes(),
         );
         let id = client
             .upload(UploadRequest::from_raw("Facture mars.pdf", pdf))
@@ -6284,7 +6154,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            finding_no_attributes(),
         )
     }
 
@@ -6612,52 +6481,7 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            finding_no_attributes(),
         )
-    }
-
-    /// A client uploading through `changelog` with a model embedding once,
-    /// classifying every upload as `r#type`, reading attributes with
-    /// `extractor` and checking them with `attributes`.
-    fn client_extracting_with(
-        changelog: Arc<RecordingChangelog>,
-        r#type: Option<DocumentType>,
-        extractor: MockExtractionService,
-        attributes: MockAttributesService,
-    ) -> DocumentsClient<MockStorage> {
-        let (embedder, _) = embedder_embedding_once();
-        let mut cache = MockEmbeddingCache::new();
-        cache.expect_put().times(1).return_const(());
-        DocumentsClient::new(
-            storage_for_a_new_upload(),
-            changelog,
-            None,
-            Arc::new(attributes),
-            unused_indexer(),
-            Arc::new(embedder),
-            Arc::new(cache),
-            classifier_returning(
-                FakeClassification::new()
-                    .with_type(r#type)
-                    .with_folder(None)
-                    .build(),
-                1,
-            ),
-            no_folders(),
-            Arc::new(extractor),
-        )
-    }
-
-    /// An [`AttributesService`] accepting the metadata checked before
-    /// embedding, which carries no attribute yet.
-    fn attributes_checking_no_attribute() -> MockAttributesService {
-        let mut attributes = MockAttributesService::new();
-        attributes
-            .expect_check()
-            .withf(|attributes| attributes.is_empty())
-            .times(1)
-            .returning(|_| Ok(()));
-        attributes
     }
 
     fn net_pay() -> BTreeMap<String, Attribute> {
@@ -6670,174 +6494,12 @@ mod tests {
         )])
     }
 
-    #[tokio::test]
-    async fn upload_publishes_the_attributes_read_from_the_document_for_its_type() {
-        let mut found = net_pay();
-        found.insert("employer".to_string(), Attribute::Integer(1));
-        let read = found.clone();
-        let mut extractor = MockExtractionService::new();
-        extractor
-            .expect_extract()
-            .withf(|transcript, r#type, _| {
-                transcript.contains("Net a payer") && *r#type == Some(DocumentType::Payslip)
-            })
-            .times(1)
-            .returning(move |_, _, _| Ok(read.clone()));
-        let mut attributes = attributes_checking_no_attribute();
-        attributes
-            .expect_retain_valid()
-            .withf(move |attributes| *attributes == found)
-            .times(1)
-            .returning(|_| Ok(net_pay()));
-        let changelog = Arc::new(RecordingChangelog::default());
-        let client = client_extracting_with(
-            changelog.clone(),
-            Some(DocumentType::Payslip),
-            extractor,
-            attributes,
-        );
-
-        client
-            .upload(UploadRequest::from_raw(
-                "a.pdf",
-                build_pdf("Net a payer : 1 950,40 EUR"),
-            ))
-            .await
-            .unwrap();
-
-        assert_eq!(published_metadata(&changelog).attributes, net_pay());
-    }
-
-    #[tokio::test]
-    async fn upload_publishes_the_attributes_given_checked_over_those_read() {
-        let given = net_pay();
-        let mut read = BTreeMap::from([(
-            "net_pay".to_string(),
-            Attribute::Amount {
-                minor_units: 1,
-                currency: "EUR".to_string(),
-            },
-        )]);
-        read.insert(
-            "employer".to_string(),
-            Attribute::String("ACME".to_string()),
-        );
-        let mut extractor = MockExtractionService::new();
-        extractor
-            .expect_extract()
-            .times(1)
-            .returning(move |_, _, _| Ok(read.clone()));
-        let mut attributes = MockAttributesService::new();
-        attributes
-            .expect_check()
-            .withf(|attributes| *attributes == net_pay())
-            .times(1)
-            .returning(|_| Ok(()));
-        attributes
-            .expect_retain_valid()
-            .times(1)
-            .returning(|attributes| Ok(attributes));
-        let changelog = Arc::new(RecordingChangelog::default());
-        let client = client_extracting_with(
-            changelog.clone(),
-            Some(DocumentType::Payslip),
-            extractor,
-            attributes,
-        );
-        let mut request = UploadRequest::from_raw("a.pdf", build_pdf("Net a payer : 1 950,40 EUR"));
-        request.attributes = given;
-
-        client.upload(request).await.unwrap();
-
-        let mut expected = net_pay();
-        expected.insert(
-            "employer".to_string(),
-            Attribute::String("ACME".to_string()),
-        );
-        assert_eq!(published_metadata(&changelog).attributes, expected);
-    }
-
-    #[tokio::test]
-    async fn upload_reads_the_attributes_as_tuned_for_the_documents_language() {
-        let mut extractor = MockExtractionService::new();
-        extractor
-            .expect_extract()
-            .withf(|_, _, language| language.as_deref() == Some("fr"))
-            .times(1)
-            .returning(|_, _, _| Ok(BTreeMap::new()));
-        let changelog = Arc::new(RecordingChangelog::default());
-        let client = client_extracting_with(
-            changelog.clone(),
-            Some(DocumentType::Invoice),
-            extractor,
-            attributes_checking_no_attribute(),
-        );
-
-        client
-            .upload(UploadRequest::from_raw(
-                "a.pdf",
-                pdf_of_lines(&[
-                    "Nous vous remercions de votre commande.",
-                    "Le montant total de cette facture est a regler",
-                    "avant la fin du mois par virement bancaire.",
-                ]),
-            ))
-            .await
-            .unwrap();
-
-        assert_eq!(
-            published_metadata(&changelog).language.as_deref(),
-            Some("fr")
-        );
-    }
-
-    #[tokio::test]
-    async fn upload_reads_the_attributes_of_a_document_it_couldn_t_type() {
-        let mut extractor = MockExtractionService::new();
-        extractor
-            .expect_extract()
-            .withf(|_, r#type, _| r#type.is_none())
-            .times(1)
-            .returning(|_, _, _| Ok(net_pay()));
-        let mut attributes = attributes_checking_no_attribute();
-        attributes.expect_retain_valid().times(1).returning(Ok);
-        let changelog = Arc::new(RecordingChangelog::default());
-        // No embedding model: no classification either.
-        let client = DocumentsClient::new(
-            storage_for_a_new_upload(),
-            changelog.clone(),
-            None,
-            Arc::new(attributes),
-            unused_indexer(),
-            embedder_without_model(),
-            unused_cache(),
-            unused_classifier(),
-            no_folders(),
-            Arc::new(extractor),
-        );
-
-        client
-            .upload(UploadRequest::from_raw(
-                "a.pdf",
-                build_pdf("Net a payer : 1 950,40 EUR"),
-            ))
-            .await
-            .unwrap();
-
-        let metadata = published_metadata(&changelog);
-        assert_eq!((metadata.r#type, metadata.attributes), (None, net_pay()));
-    }
-
     /// A client that uploads without an embedding model (so without
-    /// classifying), its extraction finding nothing.
-    fn client_publishing_to(changelog: Arc<RecordingChangelog>) -> DocumentsClient<MockStorage> {
-        let mut extractor = MockExtractionService::new();
-        extractor
-            .expect_extract()
-            .returning(|_, _, _| Ok(BTreeMap::new()));
-        let mut attributes = MockAttributesService::new();
-        attributes.expect_check().returning(|_| Ok(()));
-        attributes.expect_retain_valid().returning(Ok);
+    /// classifying), checking metadata with `attributes`.
+    fn client_checking_with(
+        changelog: Arc<RecordingChangelog>,
+        attributes: MockAttributesService,
+    ) -> DocumentsClient<MockStorage> {
         DocumentsClient::new(
             storage_for_a_new_upload(),
             changelog,
@@ -6848,8 +6510,77 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            Arc::new(extractor),
         )
+    }
+
+    /// A client that uploads without an embedding model (so without
+    /// classifying), accepting any metadata.
+    fn client_publishing_to(changelog: Arc<RecordingChangelog>) -> DocumentsClient<MockStorage> {
+        let mut attributes = MockAttributesService::new();
+        attributes.expect_check().returning(|_| Ok(()));
+        client_checking_with(changelog, attributes)
+    }
+
+    #[tokio::test]
+    async fn upload_publishes_the_attributes_given_once_checked() {
+        let mut attributes = MockAttributesService::new();
+        attributes
+            .expect_check()
+            .withf(|attributes| *attributes == net_pay())
+            .times(1)
+            .returning(|_| Ok(()));
+        let changelog = Arc::new(RecordingChangelog::default());
+        let client = client_checking_with(changelog.clone(), attributes);
+        let mut request = UploadRequest::from_raw("a.pdf", build_pdf("Net a payer : 1 950,40 EUR"));
+        request.attributes = net_pay();
+
+        client.upload(request).await.unwrap();
+
+        assert_eq!(published_metadata(&changelog).attributes, net_pay());
+    }
+
+    #[tokio::test]
+    async fn upload_publishes_no_attribute_none_given() {
+        let changelog = Arc::new(RecordingChangelog::default());
+        let client = client_publishing_to(changelog.clone());
+
+        client
+            .upload(UploadRequest::from_raw(
+                "a.pdf",
+                build_pdf("Net a payer : 1 950,40 EUR"),
+            ))
+            .await
+            .unwrap();
+
+        assert!(published_metadata(&changelog).attributes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn upload_fails_on_an_attribute_the_definitions_refuse_before_publishing() {
+        let mut attributes = MockAttributesService::new();
+        attributes
+            .expect_check()
+            .times(1)
+            .returning(|_| Err(ErrorKind::InvalidAttribute("net_pay".to_string()).into()));
+        let changelog = Arc::new(RecordingChangelog::default());
+        let client = DocumentsClient::new(
+            storage_for_a_new_upload(),
+            changelog.clone(),
+            None,
+            Arc::new(attributes),
+            unused_indexer(),
+            unused_embedder(),
+            unused_cache(),
+            unused_classifier(),
+            no_folders(),
+        );
+        let mut request = UploadRequest::from_raw("a.pdf", build_pdf("Net a payer"));
+        request.attributes = net_pay();
+
+        let err = client.upload(request).await.unwrap_err();
+
+        assert_eq!(err.code(), crate::ErrorCode::InvalidAttribute, "{err}");
+        assert!(changelog.sent.lock().unwrap().is_empty());
     }
 
     /// A one-page PDF with each of `lines` on a line of its own.
@@ -6902,86 +6633,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn upload_publishes_the_document_without_attributes_when_reading_them_fails() {
-        let mut extractor = MockExtractionService::new();
-        extractor
-            .expect_extract()
-            .times(1)
-            .returning(|_, _, _| Err(ErrorKind::ModelDownloadStatus(503).into()));
-        let changelog = Arc::new(RecordingChangelog::default());
-        let client = client_extracting_with(
-            changelog.clone(),
-            Some(DocumentType::Payslip),
-            extractor,
-            attributes_checking_no_attribute(),
-        );
-
-        client
-            .upload(UploadRequest::from_raw("a.pdf", build_pdf("Net a payer")))
-            .await
-            .unwrap();
-
-        let metadata = published_metadata(&changelog);
-        assert_eq!(metadata.r#type, Some(DocumentType::Payslip));
-        assert!(metadata.attributes.is_empty());
-    }
-
-    #[tokio::test]
-    async fn upload_publishes_the_document_without_attributes_when_checking_them_fails() {
-        let mut extractor = MockExtractionService::new();
-        extractor
-            .expect_extract()
-            .times(1)
-            .returning(|_, _, _| Ok(net_pay()));
-        let mut attributes = attributes_checking_no_attribute();
-        attributes
-            .expect_retain_valid()
-            .times(1)
-            .returning(|_| Err(ErrorKind::InvalidAttribute("unreachable".to_string()).into()));
-        let changelog = Arc::new(RecordingChangelog::default());
-        let client = client_extracting_with(
-            changelog.clone(),
-            Some(DocumentType::Payslip),
-            extractor,
-            attributes,
-        );
-
-        client
-            .upload(UploadRequest::from_raw("a.pdf", build_pdf("Net a payer")))
-            .await
-            .unwrap();
-
-        assert!(published_metadata(&changelog).attributes.is_empty());
-    }
-
-    #[tokio::test]
-    async fn upload_never_checks_attributes_it_found_none_of() {
-        let mut extractor = MockExtractionService::new();
-        extractor
-            .expect_extract()
-            .times(1)
-            .returning(|_, _, _| Ok(BTreeMap::new()));
-        let changelog = Arc::new(RecordingChangelog::default());
-        // No `expect_retain_valid()`: never asked.
-        let client = client_extracting_with(
-            changelog.clone(),
-            Some(DocumentType::Letter),
-            extractor,
-            attributes_checking_no_attribute(),
-        );
-
-        client
-            .upload(UploadRequest::from_raw(
-                "a.pdf",
-                build_pdf("Madame, Monsieur"),
-            ))
-            .await
-            .unwrap();
-
-        assert!(published_metadata(&changelog).attributes.is_empty());
-    }
-
-    #[tokio::test]
     async fn start_model_loading_loads_the_embedding_model() {
         let (loaded, was_loaded) = tokio::sync::oneshot::channel();
         let loaded = Mutex::new(Some(loaded));
@@ -6993,7 +6644,6 @@ mod tests {
             Ok(())
         });
 
-        // GLiNER isn't preloaded: only scraper runs and uploads load it.
         let _loading = start_model_loading(Arc::new(embedder));
 
         tokio::time::timeout(std::time::Duration::from_secs(10), was_loaded)
