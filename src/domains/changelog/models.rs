@@ -183,9 +183,7 @@ pub(crate) enum Change {
         name: String,
     },
     /// Its type, every attribute it now has (one left out is removed) and
-    /// the date it was issued on (`None` for none). `issued_on` came last:
-    /// an older event carries none, but maybe the legacy `issued_on`
-    /// attribute (see `documents::lift_issued_on`).
+    /// the date it was issued on (`None` for none).
     DocumentAttributesUpdated {
         r#type: Option<DocumentType>,
         attributes: BTreeMap<String, Attribute>,

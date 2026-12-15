@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use crate::domains::documents::attributes::Storage as AttributeStorage;
 use crate::domains::documents::{
-    AttributeDefinition, Document, Indexer, Storage as DocumentStorage, lift_issued_on,
+    AttributeDefinition, Document, Indexer, Storage as DocumentStorage,
 };
 use crate::domains::folders::{Applier as FolderApplier, Folder, FolderPatch};
 use crate::domains::scrapers::StateStorage as ScraperStateStorage;
@@ -467,12 +467,12 @@ impl<
                     Change::DocumentRenamed { name } => metadata.name = name,
                     Change::DocumentAttributesUpdated {
                         r#type,
-                        mut attributes,
+                        attributes,
                         issued_on,
                     } => {
                         metadata.r#type = r#type;
-                        metadata.issued_on = lift_issued_on(issued_on, &mut attributes);
                         metadata.attributes = attributes;
+                        metadata.issued_on = issued_on;
                     }
                     Change::DocumentMoved { folder_id } => metadata.folder_id = folder_id,
                     _ => unreachable!("matched above"),
@@ -2332,26 +2332,6 @@ mod tests {
                     r#type: Some(DocumentType::Invoice),
                     attributes: attributes.clone(),
                     issued_on: Some("2026-01-31".to_string()),
-                    ..cached.clone()
-                },
-            ),
-            (
-                // Published before the date was a field of its own.
-                Change::DocumentAttributesUpdated {
-                    r#type: Some(DocumentType::Invoice),
-                    attributes: BTreeMap::from([
-                        ("amount".to_string(), Attribute::Integer(42)),
-                        (
-                            "issued_on".to_string(),
-                            Attribute::Date("2025-12-01".to_string()),
-                        ),
-                    ]),
-                    issued_on: None,
-                },
-                Metadata {
-                    r#type: Some(DocumentType::Invoice),
-                    attributes: attributes.clone(),
-                    issued_on: Some("2025-12-01".to_string()),
                     ..cached.clone()
                 },
             ),

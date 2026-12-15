@@ -3,11 +3,7 @@
 //! against and scripts set values for (the server keeps none).
 //!
 //! Documents' encrypted metadata, and the user's own definitions, refer to
-//! these by name, so never remove one nor change its type. The one
-//! exception, `issued_on`, became a field of its own
-//! (`Metadata::issued_on`), which older events' attribute is moved into as
-//! they're read (`documents::lift_issued_on`), and a name no attribute can
-//! take since (see `service::check_attribute_name`). A new default
+//! these by name, so never remove one nor change its type. A new default
 //! whose name a user already defined takes over that name: the user's own
 //! definition stops being listed (see [`super::Service::list`]).
 

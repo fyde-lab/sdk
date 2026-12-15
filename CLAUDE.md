@@ -47,10 +47,7 @@ encrypts/decrypts, storage adapters (`storage_sqlite.rs`, `SqliteClient`) only r
   Add one only deliberately, because older clients then fail to decode the whole metadata (or
   the `AttributeDefined` event).
 - Default attributes (`documents/attributes/defaults.rs`): never remove one nor change its type
-  or name, since documents and the user's own definitions refer to them by name. The one
-  exception, `issued_on`, became `Metadata::issued_on`: `documents::lift_issued_on` moves older
-  events' attribute into it as they're read (`MetadataWire`, `DocumentAttributesUpdated`), and
-  no attribute may take that name since.
+  or name, since documents and the user's own definitions refer to them by name.
 - `Metadata` is positional MessagePack (`MetadataWire`, which keeps slots for removed fields):
   never remove a field, and give new fields `#[serde(default)]`.
 - Changelog event payloads must keep decoding forever. `EventType` has one variant per action

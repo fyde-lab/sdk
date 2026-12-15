@@ -203,29 +203,8 @@ pub struct Metadata {
     /// The date the document was issued on, as printed on it, an ISO 8601
     /// `YYYY-MM-DD` calendar date (which sorts chronologically as plain
     /// text), or `None` when it isn't known. A field of its own rather than
-    /// an attribute, so it can be indexed, sorted and filtered on: it was
-    /// the `issued_on` default attribute before, which [`lift_issued_on`]
-    /// still reads out of older events.
+    /// an attribute, so it can be indexed, sorted and filtered on.
     pub issued_on: Option<String>,
-}
-
-/// The name of the attribute [`Metadata::issued_on`] was before it was a
-/// field: never an attribute's name since.
-pub(crate) const ISSUED_ON: &str = "issued_on";
-
-/// `issued_on`, or else the date of the legacy `issued_on` attribute in
-/// `attributes` (see [`Metadata::issued_on`]), which is taken out of them
-/// either way: an event published before the date was a field of its own
-/// carries it there.
-pub(crate) fn lift_issued_on(
-    issued_on: Option<String>,
-    attributes: &mut BTreeMap<String, Attribute>,
-) -> Option<String> {
-    let legacy = match attributes.remove(ISSUED_ON) {
-        Some(Attribute::Date(date)) => Some(date),
-        _ => None,
-    };
-    issued_on.or(legacy)
 }
 
 /// [`Metadata`]'s serialized form: changelog events are MessagePack-encoded
@@ -251,8 +230,7 @@ struct MetadataWire {
 }
 
 impl From<MetadataWire> for Metadata {
-    fn from(mut wire: MetadataWire) -> Self {
-        let issued_on = lift_issued_on(wire.issued_on, &mut wire.attributes);
+    fn from(wire: MetadataWire) -> Self {
         Self {
             id: wire.id,
             name: wire.name,
@@ -266,7 +244,7 @@ impl From<MetadataWire> for Metadata {
             folder_id: wire.folder_id,
             attributes: wire.attributes,
             language: wire.language,
-            issued_on,
+            issued_on: wire.issued_on,
         }
     }
 }
@@ -1173,62 +1151,6 @@ mod tests {
                 issued_on: None,
                 ..metadata
             }
-        );
-    }
-
-    #[test]
-    fn metadata_encoded_before_issue_dates_were_a_field_reads_the_legacy_attribute() {
-        let metadata = FakeMetadata::new().with_issued_on(None).build();
-        let mut attributes = metadata.attributes.clone();
-        attributes.insert(
-            "issued_on".to_string(),
-            Attribute::Date("2025-12-01".to_string()),
-        );
-        // The 12 fields `MetadataWire` had before `issued_on`, the date
-        // among the attributes.
-        let before = (
-            metadata.id,
-            &metadata.name,
-            &metadata.original_name,
-            &metadata.content_type,
-            metadata.created_at,
-            metadata.size,
-            &metadata.checksum,
-            &metadata.transcript,
-            metadata.r#type,
-            metadata.folder_id,
-            &attributes,
-            &metadata.language,
-        );
-
-        let decoded: Metadata =
-            rmp_serde::from_slice(&rmp_serde::to_vec(&before).unwrap()).unwrap();
-
-        assert_eq!(
-            decoded,
-            Metadata {
-                issued_on: Some("2025-12-01".to_string()),
-                ..metadata
-            }
-        );
-    }
-
-    #[test]
-    fn lift_issued_on_prefers_the_field_and_always_drops_the_legacy_attribute() {
-        let mut attributes = BTreeMap::from([
-            (
-                "issued_on".to_string(),
-                Attribute::Date("2025-12-01".to_string()),
-            ),
-            ("net_pay".to_string(), Attribute::Integer(42)),
-        ]);
-
-        let issued_on = lift_issued_on(Some("2026-01-31".to_string()), &mut attributes);
-
-        assert_eq!(issued_on.as_deref(), Some("2026-01-31"));
-        assert_eq!(
-            attributes,
-            BTreeMap::from([("net_pay".to_string(), Attribute::Integer(42))])
         );
     }
 
