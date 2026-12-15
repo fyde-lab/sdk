@@ -1,11 +1,13 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use async_trait::async_trait;
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::{ErrorCode, ErrorContext as _, Result};
+use crate::{ErrorCode, ErrorContext as _, ErrorKind, Result};
 
+use super::attributes::{Attribute, check_values, is_calendar_date};
 use super::{
     DEFAULT_BIN_RETENTION_DAYS, Document, Metadata, SearchFacets, SearchFilters, SearchQuery,
     Service, SimilarDocument, SyncProgress, Thumbnail, TrashedDocument, UploadRequest,
@@ -22,7 +24,9 @@ use super::{
 /// together under the same `out_dir`. There is no local cache and no server
 /// connection, so every other [`Service`] method is a no-op — nothing in
 /// the scraper flow (`fyde.save_document` → [`Service::upload`] only) calls
-/// them.
+/// them. Its attributes and issue date are still checked as far as they can
+/// be without the account's definitions (see [`check_values`]), so a script
+/// setting one that could never be valid fails here as it would in the app.
 pub(crate) struct DevDocumentsClient {
     out_dir: PathBuf,
     scraper_name: String,
@@ -41,6 +45,15 @@ impl DevDocumentsClient {
 impl Service for DevDocumentsClient {
     async fn upload(&self, request: UploadRequest) -> Result<Uuid> {
         let id = Uuid::new_v4();
+        check_values(&request.attributes).context("invalid scraped document attributes")?;
+        if let Some(issued_on) = &request.issued_on
+            && !is_calendar_date(issued_on)
+        {
+            return Err(ErrorKind::InvalidAttribute(format!(
+                "the scraped document's issue date {issued_on:?} isn't a YYYY-MM-DD calendar date"
+            ))
+            .into());
+        }
 
         let (name, content) = match request.source {
             UploadSource::Path(path) => {
@@ -60,6 +73,8 @@ impl Service for DevDocumentsClient {
             id,
             original_name: &name,
             name: request.name.as_deref(),
+            issued_on: request.issued_on.as_deref(),
+            attributes: &request.attributes,
         };
         let metadata = serde_json::to_vec_pretty(&metadata)
             .with_context(|| format!("serializing metadata for scraped document {name}"))?;
@@ -176,11 +191,15 @@ impl Service for DevDocumentsClient {
 /// The metadata [`DevDocumentsClient::upload`] writes as JSON next to each
 /// saved document: only what the caller set on the [`UploadRequest`], since
 /// there is no parser (and so no transcript or classification) here.
+/// Attributes are written as they're serialized everywhere else (`{"type":
+/// "date", "value": "2026-01-31"}`).
 #[derive(Debug, Serialize)]
 struct DevMetadata<'a> {
     id: Uuid,
     original_name: &'a str,
     name: Option<&'a str>,
+    issued_on: Option<&'a str>,
+    attributes: &'a BTreeMap<String, Attribute>,
 }
 
 #[cfg(test)]
@@ -252,7 +271,70 @@ mod tests {
                 "id": id,
                 "original_name": "payslip.pdf",
                 "name": "Payslip January",
+                "issued_on": null,
+                "attributes": {},
             })
         );
+    }
+
+    #[tokio::test]
+    async fn upload_writes_the_issue_date_and_attributes_given() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out_dir = tmp.path().join("out");
+        let client = DevDocumentsClient::new(out_dir.clone(), "didaxis");
+
+        let mut request = UploadRequest::from_raw("payslip.pdf", b"the pdf content".to_vec());
+        request.issued_on = Some("2026-01-31".to_string());
+        request.attributes = BTreeMap::from([(
+            "net_pay".to_string(),
+            Attribute::Amount {
+                minor_units: 215_050,
+                currency: "EUR".to_string(),
+            },
+        )]);
+        client.upload(request).await.unwrap();
+
+        let json: serde_json::Value = serde_json::from_slice(
+            &tokio::fs::read(out_dir.join("didaxis").join("payslip.json"))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(json["issued_on"], "2026-01-31");
+        assert_eq!(
+            json["attributes"],
+            serde_json::json!({
+                "net_pay": {"type": "amount", "value": {"minor_units": 215050, "currency": "EUR"}},
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_refuses_an_issue_date_that_isnt_a_calendar_date_and_saves_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out_dir = tmp.path().join("out");
+        let client = DevDocumentsClient::new(out_dir.clone(), "didaxis");
+
+        let mut request = UploadRequest::from_raw("payslip.pdf", b"the pdf content".to_vec());
+        request.issued_on = Some("31/01/2026".to_string());
+        let err = client.upload(request).await.unwrap_err();
+
+        assert_eq!(err.code(), crate::ErrorCode::InvalidAttribute, "{err}");
+        assert!(!out_dir.join("didaxis").exists());
+    }
+
+    #[tokio::test]
+    async fn upload_refuses_an_attribute_that_could_never_be_valid_and_saves_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out_dir = tmp.path().join("out");
+        let client = DevDocumentsClient::new(out_dir.clone(), "didaxis");
+
+        let mut request = UploadRequest::from_raw("payslip.pdf", b"the pdf content".to_vec());
+        request.attributes =
+            BTreeMap::from([("due_on".to_string(), Attribute::Date("soon".to_string()))]);
+        let err = client.upload(request).await.unwrap_err();
+
+        assert_eq!(err.code(), crate::ErrorCode::InvalidAttribute, "{err}");
+        assert!(!out_dir.join("didaxis").exists());
     }
 }
