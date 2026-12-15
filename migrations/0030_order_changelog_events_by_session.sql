@@ -1,11 +1,7 @@
--- Events are no longer chained by the server or recognised by digest: the
--- server names the session that recorded each one, each carries that
--- session's sequence number, encrypted with it, and the last seq applied
--- from each session is what tells a replay apart.
-DROP TABLE IF EXISTS applied_changelog_events;
-
 -- The seq of the last event applied from each session
--- (`changelog::storage::CursorStorage::last_seq`).
+-- (`changelog::storage::CursorStorage::last_seq`): each event carries its
+-- session's id and sequence number, encrypted with it, and this is what
+-- tells a replay apart.
 CREATE TABLE IF NOT EXISTS changelog_sessions (
     session_id TEXT PRIMARY KEY NOT NULL,
     last_seq INTEGER NOT NULL
