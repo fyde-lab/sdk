@@ -255,7 +255,7 @@ debug = false
 [dev-dependencies]
 # Only used to hand-build minimal PDF fixtures for `documents/transcript.rs`
 # tests; extraction itself uses `hayro` (a regular dependency).
-lopdf = "0.39"
+lopdf = "0.48"
 # Only used to hand-build a `log` record for `tools::log` tests.
 log = "0.4.34"
 mockall = "0.15.0"
