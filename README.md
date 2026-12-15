@@ -1,12 +1,14 @@
 # fyde-sdk
 
-Rust client library for a fyde server. It handles accounts (OPAQUE password authentication), end-to-end encrypted documents synced through the server's changelog, and Lua scripts: parsers that classify documents and scrapers that fetch them from third-party sites. It is a plain Rust library: the Kotlin Multiplatform app (`../application`) reaches it through its own native bindings crate (`application/sdkBridge/rust`).
+Rust client library for a fyde server. It handles accounts (OPAQUE password authentication), end-to-end encrypted documents synced through the server's changelog, and Lua scripts, listed and fetched from the script store (fyde-lab/store): parsers that classify documents and scrapers that fetch them from third-party sites. It is a plain Rust library: the Kotlin Multiplatform app (`../application`) reaches it through its own native bindings crate (`application/sdkBridge/rust`).
 
 ```rust
 use fyde_sdk::{Client, ClientConfig, LogLevel, Storage};
 
 let client = Client::init(ClientConfig {
     url: "http://127.0.0.1:40051".into(),
+    // The script store, where scripts and their icons come from.
+    store_url: "http://127.0.0.1:40060".into(),
     client_name: "desktop".into(),
     // The database lands at fyde-data/desktop/fyde.db.
     storage: Storage::Disk("fyde-data".into()),

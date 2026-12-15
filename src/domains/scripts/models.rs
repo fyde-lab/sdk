@@ -8,9 +8,8 @@ use uuid::Uuid;
 
 use crate::{Error, ErrorKind};
 
-/// What kind of script this is, opaque to the server beyond storage and
-/// filtering (see `Script`/`CreateScriptRequest`/`UpdateScriptRequest`'s
-/// `type` field in `../../../../server/protos/scripts/v1/scripts.proto`).
+/// What kind of script this is: the `type` of a script in the store's API
+/// (and of its folder in fyde-scripts).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ScriptType {
@@ -94,17 +93,19 @@ pub struct ScriptParameterChoice {
     pub label: String,
 }
 
-/// A user-authored script, as returned by [`super::Service::fetch_script`]/
-/// [`super::Service::list_user_scripts`]/[`super::Service::create_script`].
-/// Unlike [`crate::Document`], script content is not encrypted client-side —
-/// the server stores and can serve it in the clear, since scripts can be
-/// marked public and shared between users.
+/// One version of a script, as the store serves it (see
+/// [`super::Service::fetch_script`]) and an installation records it.
+/// Unlike [`crate::Document`], script content is public: the store serves
+/// every approved version to anyone, in the clear.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Script {
     pub(super) id: Uuid,
     pub(super) name: String,
     pub(super) description: String,
     pub(super) short_description: String,
+    /// Always `true` for a script from the store, which only serves
+    /// approved scripts to everyone. Kept for the installations published
+    /// before, whose events carry it.
     pub(super) is_public: bool,
     /// The id of the script's icon, fetched with
     /// [`crate::IconsService::fetch_icon`].
@@ -123,6 +124,12 @@ pub struct Script {
     /// The parameters this script needs from the user before it can run,
     /// keyed by the parameter's machine name.
     pub(super) parameters: HashMap<String, ScriptParameter>,
+    /// Where the store serves this exact version of the script (see
+    /// [`Script::url`]). Last, and empty in an installation published
+    /// before scripts came from the store: events are positional
+    /// MessagePack, which must keep decoding.
+    #[serde(default)]
+    pub(super) url: String,
 }
 
 impl Script {
@@ -179,11 +186,17 @@ impl Script {
     pub fn parameters(&self) -> &HashMap<String, ScriptParameter> {
         &self.parameters
     }
+
+    /// The store's address for this exact version of the script, where it
+    /// can be fetched again (an installation records it with the script).
+    /// Empty for a script installed before scripts came from the store.
+    pub fn url(&self) -> &str {
+        &self.url
+    }
 }
 
 /// Everything about a [`Script`] but its content ([`Script::script`]), as
-/// returned by [`super::Service::list_user_scripts`]/
-/// [`super::Service::list_public_scripts`]. Fetch the script itself with
+/// returned by [`super::Service::list_public_scripts`]. Fetch the script itself with
 /// [`super::Service::fetch_script`] to run it, and its icon with
 /// [`crate::IconsService::fetch_icon`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -204,6 +217,9 @@ pub struct ScriptMetadata {
     pub(super) script_type: ScriptType,
     /// See [`Script::parameters`].
     pub(super) parameters: HashMap<String, ScriptParameter>,
+    /// See [`Script::url`].
+    #[serde(default)]
+    pub(super) url: String,
 }
 
 impl ScriptMetadata {
@@ -253,6 +269,11 @@ impl ScriptMetadata {
     pub fn parameters(&self) -> &HashMap<String, ScriptParameter> {
         &self.parameters
     }
+
+    /// See [`Script::url`].
+    pub fn url(&self) -> &str {
+        &self.url
+    }
 }
 
 impl From<Script> for ScriptMetadata {
@@ -269,6 +290,7 @@ impl From<Script> for ScriptMetadata {
             last_updated: script.last_updated,
             script_type: script.script_type,
             parameters: script.parameters,
+            url: script.url,
         }
     }
 }
@@ -469,6 +491,7 @@ impl FakeScript {
                 last_updated: crate::tools::testing::random_past_timestamp(),
                 script_type: ScriptType::Scraper,
                 parameters: HashMap::new(),
+                url: String::new(),
             },
         }
     }
@@ -498,7 +521,13 @@ impl FakeScript {
         self
     }
 
-    pub fn build(self) -> Script {
+    /// The script, with the URL the store would serve its id and version
+    /// at.
+    pub fn build(mut self) -> Script {
+        self.script.url = format!(
+            "https://store.example/api/v1/scripts/{}/versions/{}",
+            self.script.id, self.script.version
+        );
         self.script
     }
 }
@@ -580,6 +609,72 @@ impl FakeInstalledScript {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`Script`] as installations published it before scripts came from
+    /// the store: the same fields, in the same order, without `url`.
+    #[derive(Serialize)]
+    struct ScriptBeforeTheStore {
+        id: Uuid,
+        name: String,
+        description: String,
+        short_description: String,
+        is_public: bool,
+        icon_id: Option<Uuid>,
+        allowed_domains: Vec<String>,
+        version: u64,
+        script: String,
+        last_updated: i64,
+        script_type: ScriptType,
+        parameters: HashMap<String, ScriptParameter>,
+    }
+
+    fn script_before_the_store() -> ScriptBeforeTheStore {
+        ScriptBeforeTheStore {
+            id: Uuid::now_v7(),
+            name: "Ameli".to_string(),
+            description: "Vos remboursements".to_string(),
+            short_description: "Remboursements".to_string(),
+            is_public: true,
+            icon_id: None,
+            allowed_domains: vec!["ameli.fr".to_string()],
+            version: 4,
+            script: "return 1".to_string(),
+            last_updated: 1_700_000_000,
+            script_type: ScriptType::Scraper,
+            parameters: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn a_script_published_before_the_store_decodes_without_a_url() {
+        let old = script_before_the_store();
+
+        let script: Script = rmp_serde::from_slice(&rmp_serde::to_vec(&old).unwrap()).unwrap();
+
+        assert_eq!(script.id(), old.id);
+        assert_eq!(script.version(), 4);
+        assert_eq!(script.script(), "return 1");
+        assert_eq!(script.url(), "");
+    }
+
+    #[test]
+    fn a_script_saved_before_the_store_reads_back_without_a_url() {
+        let script: Script =
+            serde_json::from_value(serde_json::to_value(script_before_the_store()).unwrap())
+                .unwrap();
+
+        assert_eq!(script.url(), "");
+    }
+
+    #[test]
+    fn a_script_keeps_its_url_through_messagepack() {
+        let script = FakeScript::new().build();
+
+        let decoded: Script = rmp_serde::from_slice(&rmp_serde::to_vec(&script).unwrap()).unwrap();
+
+        assert_eq!(decoded.url(), script.url());
+        assert!(!decoded.url().is_empty());
+    }
 
     #[test]
     fn installed_script_roundtrips_through_json() {

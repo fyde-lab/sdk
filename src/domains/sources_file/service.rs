@@ -138,22 +138,8 @@ impl<C: Cipher> SourcesFileClient<C> {
         Ok(waiting)
     }
 
-    /// Enables `account`'s script (unless an earlier account in this import
-    /// already did, as listed in `enabled`), then installs it filing into
-    /// `folder_id`.
-    async fn install(
-        &self,
-        account: ImportAccount,
-        folder_id: Option<Uuid>,
-        enabled: &mut HashSet<Uuid>,
-    ) -> Result<Uuid> {
-        if !enabled.contains(&account.script_id) {
-            self.scripts
-                .enable_script(account.script_id)
-                .await
-                .context("failed to enable an imported account's script")?;
-            enabled.insert(account.script_id);
-        }
+    /// Installs `account`'s script filing into `folder_id`.
+    async fn install(&self, account: ImportAccount, folder_id: Option<Uuid>) -> Result<Uuid> {
         self.scripts
             .install_script(InstallScriptRequest {
                 installation_id: None,
@@ -259,7 +245,6 @@ impl<C: Cipher> Service for SourcesFileClient<C> {
             .await
             .context("failed to wait for the new folders to sync")?;
 
-        let mut enabled = HashSet::new();
         let mut outcomes = Vec::with_capacity(accounts.len());
         for (account, folder_id) in accounts.into_iter().zip(folder_ids) {
             let folder_id = folder_id.and_then(|folder_id| match folder_id {
@@ -279,7 +264,7 @@ impl<C: Cipher> Service for SourcesFileClient<C> {
                     ImportOutcome::MissingParameters { folder_id }
                 }
                 (ImportAccountStatus::Ready, Ok(folder_id)) => {
-                    match self.install(account, folder_id, &mut enabled).await {
+                    match self.install(account, folder_id).await {
                         Ok(installation_id) => ImportOutcome::Installed { installation_id },
                         Err(err) => ImportOutcome::Failed(err),
                     }
@@ -859,11 +844,6 @@ mod tests {
         let created = Arc::new(Mutex::new(Vec::new()));
         let installs = Arc::new(Mutex::new(Vec::new()));
         let mut scripts = MockScripts::new();
-        scripts
-            .expect_enable_script()
-            .withf(move |id| *id == script_id)
-            .times(1)
-            .returning(|_| Ok(()));
         let recorded = installs.clone();
         scripts
             .expect_install_script()
@@ -905,7 +885,6 @@ mod tests {
     async fn import_creates_a_new_path_level_by_level_with_its_appearance_on_top() {
         let created = Arc::new(Mutex::new(Vec::new()));
         let mut scripts = MockScripts::new();
-        scripts.expect_enable_script().returning(|_| Ok(()));
         scripts
             .expect_install_script()
             .returning(|_| Ok(Uuid::now_v7()));
@@ -970,21 +949,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn import_goes_on_past_an_account_whose_script_cannot_be_enabled() {
+    async fn import_goes_on_past_an_account_whose_script_cannot_be_installed() {
         let refused = Uuid::now_v7();
         let mut scripts = MockScripts::new();
-        scripts.expect_enable_script().returning(move |id| {
-            if id == refused {
-                Err(ErrorKind::Grpc(tonic::Status::resource_exhausted("quota reached")).into())
-            } else {
-                Ok(())
-            }
-        });
         scripts
             .expect_install_script()
-            .withf(move |request| request.script_id != refused)
-            .times(1)
-            .returning(|_| Ok(Uuid::now_v7()));
+            .times(2)
+            .returning(move |request| {
+                if request.script_id == refused {
+                    Err(ErrorKind::ScriptNotFound(refused).into())
+                } else {
+                    Ok(Uuid::now_v7())
+                }
+            });
         let client = client(MockCipher::new(), scripts, folders_listing(Vec::new()));
 
         let outcomes = client
@@ -997,7 +974,8 @@ mod tests {
 
         assert!(matches!(
             outcomes.as_slice(),
-            [ImportOutcome::Failed(_), ImportOutcome::Installed { .. }]
+            [ImportOutcome::Failed(err), ImportOutcome::Installed { .. }]
+                if err.code() == ErrorCode::ScriptNotFound
         ));
     }
 
@@ -1009,7 +987,6 @@ mod tests {
             .expect_create()
             .returning(|request| Err(ErrorKind::InvalidFolderName(request.name).into()));
         let mut scripts = MockScripts::new();
-        scripts.expect_enable_script().returning(|_| Ok(()));
         scripts
             .expect_install_script()
             .times(1)

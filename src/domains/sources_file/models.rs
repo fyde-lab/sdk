@@ -128,7 +128,7 @@ pub enum ImportAccountStatus {
 /// What [`super::Service::import`] did with one [`ImportAccount`].
 #[derive(Debug)]
 pub enum ImportOutcome {
-    /// Installed (and its script enabled) as installation `installation_id`.
+    /// Installed as installation `installation_id`.
     /// Like any install, it shows up in
     /// [`crate::ScriptsService::list_installed_scripts`] once synced.
     Installed { installation_id: Uuid },

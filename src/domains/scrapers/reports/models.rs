@@ -92,7 +92,7 @@ pub(crate) struct Report {
 }
 
 /// The script a [`Report`]'s run ran: its id and the version it ran at, as
-/// the server's `scripts.v1` lists them.
+/// the script store serves them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ReportedScript {
     pub(crate) id: Uuid,
