@@ -151,6 +151,15 @@ tracing-log = "0.2.0"
 tonic = { version = "0.14.6", features = ["transport", "tls-ring", "tls-webpki-roots"] }
 tonic-health = "0.14.6"
 tonic-prost = "0.14.6"
+# Runs the embedding model (`documents/embedder.rs`, through `tools::tract`):
+# pure-Rust ONNX inference, so no runtime library to link or ship per target.
+# No default features: they only add LLM-specific rewrites. `tract-linalg`,
+# at `tract-onnx`'s exact version, only to turn on `multithread-mm`, so a
+# model runs on its own capped thread pool (built with `rayon`, already in
+# the tree through `tokenizers`) rather than on a single thread.
+tract-onnx = { version = "=0.23.11", default-features = false }
+tract-linalg = { version = "=0.23.11", features = ["multithread-mm"] }
+rayon = "1.12.0"
 # `fyde.http`'s browser headers under `browser_emulation`
 # (`domains/scrapers/host/http.rs`'s `browser_headers`): real browsers'
 # captured navigation headers. Pinned exactly: patch releases refresh the
@@ -238,6 +247,32 @@ opt-level = 3
 
 [profile.dev.package.blake2]
 opt-level = 3
+
+# `tract`, which runs the embedding model (`tools::tract`): unoptimized, one
+# passage takes seconds instead of a fraction of one, too slow for the
+# real-model tests or a debug build of an app. No debug info: optimized,
+# `tract-linalg`'s generated kernels take minutes to build with it. The
+# matrix kernels (`tract-linalg`) at full speed, the rest only at level 1:
+# `tract-core` alone takes minutes to build at 3.
+[profile.dev.package.tract-core]
+opt-level = 1
+debug = false
+
+[profile.dev.package.tract-data]
+opt-level = 3
+debug = false
+
+[profile.dev.package.tract-linalg]
+opt-level = 3
+debug = false
+
+[profile.dev.package.tract-onnx-opl]
+opt-level = 1
+debug = false
+
+[profile.dev.package.ndarray]
+opt-level = 3
+debug = false
 
 [dev-dependencies]
 # Only used to hand-build minimal PDF fixtures for `documents/transcript.rs`

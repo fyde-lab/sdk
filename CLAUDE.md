@@ -86,8 +86,9 @@ encrypts/decrypts, storage adapters (`storage_sqlite.rs`, `SqliteClient`) only r
   then renames the file into place. Pin new models to a fixed revision, never a branch.
   `Client::init` never waits on a download: `documents::start_model_loading` loads the embedding
   model in the background. Unit tests that `init` a `Client`
-  pass a regular file as `models_dir`. Every model run (a session's `run`) goes
-  through `tools::onnx::exclusively`, so models take turns instead of each taking its threads.
+  pass a regular file as `models_dir`. Every model run (a session's `run`, a `tools::tract`
+  model's `run`) goes through `tools::onnx::exclusively`, so models take turns instead of each
+  taking its threads.
 - Every `reqwest` client starts from `tools::http::client_builder` (rustls on `ring`). Keep
   `rustls`' default features off everywhere, or `aws-lc-rs` and its slow C build come back.
   Under `browser_emulation`, the default headers are `uagent`'s captured Firefox headers (pinned
@@ -119,7 +120,7 @@ encrypts/decrypts, storage adapters (`storage_sqlite.rs`, `SqliteClient`) only r
   an inline `Arc<Mutex<_>>` capture is.
 - Adapters test themselves for real: `grpc_client.rs`, `crypto.rs`, `storage_sqlite.rs`,
   `tools/sql/sqlite.rs`, `tools/client_dir.rs`, `tools/models` (a local HTTP server),
-  `tools/onnx`, `documents/embedder.rs`, `documents/transcript/` (PDFs built with
+  `tools/onnx`, `tools/tract`, `documents/embedder.rs`, `documents/transcript/` (PDFs built with
   `lopdf`), `secrets/storage_keystore.rs`, `changelog/storage_settings.rs`,
   `browser-wry/` (needs a display: `xvfb-run`). Real-model and real-webview
   tests are `#[ignore]`. `browser/driver.rs` tests against mocked engines (its engine traits are
@@ -251,8 +252,12 @@ methods, used behind `Arc<dyn Service>`), `models.rs`, `service.rs` and adapters
 ### On-device models and ONNX Runtime
 
 `tools::models` is the pinned registry and `ModelStore` (see its module doc). `tools::onnx` loads
-sessions and tokenizers. `ort` is pinned `=2.0.0-rc.13` (release candidates break between each
-other: bump it deliberately). Linking is per target, decided by the
+sessions and tokenizers. The embedder runs on `tract` instead (`tools::tract`: pure-Rust ONNX
+inference, nothing to link or ship), pinned exactly with the `tract-linalg` it turns
+`multithread-mm` on for: **bump them together**. Its crates are optimized in dev builds
+(`[profile.dev.package.*]`); an app's own debug profile needs the same, or embedding is ~50×
+slower. ONNX Runtime remains for GLiNER only. `ort` is pinned `=2.0.0-rc.13` (release candidates
+break between each other: bump it deliberately). Linking is per target, decided by the
 two target-specific `ort` entries in `Cargo.toml` and `build.rs`'s `ort_links_statically`.
 **Keep all three in sync.**
 

@@ -14,3 +14,4 @@ pub(crate) mod sandbox;
 pub(crate) mod sql;
 #[cfg(any(test, feature = "testing"))]
 pub(crate) mod testing;
+pub(crate) mod tract;

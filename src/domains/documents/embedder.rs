@@ -1,22 +1,20 @@
 //! Text embeddings from multilingual-e5-small (`tools::models`), run on
-//! device through ONNX Runtime. Ported from `doc-ai-poc`'s `embed.rs`. Only
+//! device with `tract` (`tools::tract`). Ported from `doc-ai-poc`'s `embed.rs`. Only
 //! turns text into vectors: what to embed is up to
 //! [`super::service::DocumentIndexer`].
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 #[cfg(test)]
 use mockall::automock;
-use ort::session::Session;
-use ort::value::Tensor;
 use tokenizers::{Tokenizer, TruncationParams};
 
 use crate::tools::models::{
     self, MULTILINGUAL_E5_SMALL, MULTILINGUAL_E5_SMALL_TOKENIZER, ModelStore,
 };
-use crate::tools::onnx;
+use crate::tools::{onnx, tract};
 use crate::{ErrorContext as _, ErrorKind, Result};
 
 /// The length of an embedding.
@@ -50,7 +48,7 @@ pub(crate) trait Embedder: Send + Sync {
     async fn embed_query(&self, query: String) -> Result<Vec<f32>>;
 }
 
-/// The [`Embedder`] running multilingual-e5-small. Its session is loaded on
+/// The [`Embedder`] running multilingual-e5-small. Its model is loaded on
 /// the first call that needs it, then kept for the embedder's lifetime.
 pub(crate) struct OnnxEmbedder {
     models: Arc<ModelStore>,
@@ -174,16 +172,14 @@ impl Embedder for OnnxEmbedder {
 }
 
 struct Loaded {
-    /// `Session::run` takes `&mut self`.
-    session: Mutex<Session>,
+    model: tract::Model,
     tokenizer: Tokenizer,
-    inputs: Vec<String>,
 }
 
 impl Loaded {
     fn open(model: &Path, tokenizer: &Path, threads: usize) -> Result<Self> {
-        let session =
-            onnx::session(model, threads).context("failed to load the embedding model")?;
+        let model = tract::Model::load(model, OUTPUT, threads)
+            .context("failed to load the embedding model")?;
         let mut tokenizer =
             onnx::tokenizer(tokenizer).context("failed to load the embedding model's tokenizer")?;
         tokenizer
@@ -194,17 +190,8 @@ impl Loaded {
             .map_err(ErrorKind::Tokenizer)
             .context("failed to configure the embedding model's tokenizer")?
             .with_padding(None);
-        let inputs = session
-            .inputs()
-            .iter()
-            .map(|input| input.name().to_string())
-            .collect();
 
-        Ok(Self {
-            session: Mutex::new(session),
-            tokenizer,
-            inputs,
-        })
+        Ok(Self { model, tokenizer })
     }
 
     /// Embeds `input`, already prefixed (see [`passage_input`]/[`query_input`]).
@@ -217,9 +204,9 @@ impl Loaded {
         let len = encoding.get_ids().len();
         let as_i64 = |values: &[u32]| values.iter().map(|&v| i64::from(v)).collect::<Vec<_>>();
 
-        let mut inputs = Vec::with_capacity(self.inputs.len());
-        for name in &self.inputs {
-            let values = match name.as_str() {
+        let mut inputs = Vec::with_capacity(self.model.inputs().len());
+        for name in self.model.inputs() {
+            inputs.push(match name.as_str() {
                 "input_ids" => as_i64(encoding.get_ids()),
                 "attention_mask" => as_i64(encoding.get_attention_mask()),
                 "token_type_ids" => as_i64(encoding.get_type_ids()),
@@ -229,24 +216,13 @@ impl Loaded {
                     ))
                     .into());
                 }
-            };
-            let tensor = Tensor::from_array(([1usize, len], values))
-                .with_context(|| format!("failed to build the embedding model's {name} input"))?;
-            inputs.push((name.clone(), tensor));
+            });
         }
 
-        let mut session = self.session.lock().unwrap_or_else(PoisonError::into_inner);
-        let session: &mut Session = &mut session;
-        let outputs = onnx::exclusively(move || session.run(inputs))
+        let (shape, values) = onnx::exclusively(|| self.model.run(&[1, len], inputs))
             .context("failed to run the embedding model")?;
-        let output = outputs.get(OUTPUT).ok_or_else(|| {
-            ErrorKind::InvalidModel(format!("the embedding model has no {OUTPUT} output"))
-        })?;
-        let (shape, values) = output
-            .try_extract_tensor::<f32>()
-            .context("failed to read the embedding model's output")?;
 
-        mean_pool(shape, values, encoding.get_attention_mask())
+        mean_pool(&shape, &values, encoding.get_attention_mask())
     }
 }
 
@@ -266,8 +242,8 @@ fn query_input(text: &str) -> String {
 
 /// Averages the token vectors of a `[1, tokens, DIMENSIONS]` output over the
 /// tokens `mask` keeps, then scales the result to unit length.
-fn mean_pool(shape: &[i64], values: &[f32], mask: &[u32]) -> Result<Vec<f32>> {
-    let expected = [1, mask.len() as i64, DIMENSIONS as i64];
+fn mean_pool(shape: &[usize], values: &[f32], mask: &[u32]) -> Result<Vec<f32>> {
+    let expected = [1, mask.len(), DIMENSIONS];
     if shape != expected || values.len() != mask.len() * DIMENSIONS {
         return Err(ErrorKind::InvalidModel(format!(
             "the embedding model returned a {shape:?} output, not {expected:?}"
@@ -326,7 +302,7 @@ mod tests {
 
     /// A `[1, tokens.len(), DIMENSIONS]` output whose token `i` is
     /// `tokens[i]` followed by zeros.
-    fn output(tokens: &[&[f32]]) -> (Vec<i64>, Vec<f32>) {
+    fn output(tokens: &[&[f32]]) -> (Vec<usize>, Vec<f32>) {
         let values = tokens
             .iter()
             .flat_map(|token| {
@@ -335,7 +311,7 @@ mod tests {
                 vector
             })
             .collect();
-        (vec![1, tokens.len() as i64, DIMENSIONS as i64], values)
+        (vec![1, tokens.len(), DIMENSIONS], values)
     }
 
     fn assert_close(actual: &[f32], expected: &[f32]) {
@@ -385,10 +361,10 @@ mod tests {
         let (_, values) = output(&[&[1.0], &[2.0]]);
 
         for shape in [
-            vec![2, 1, DIMENSIONS as i64],
-            vec![1, 3, DIMENSIONS as i64],
+            vec![2, 1, DIMENSIONS],
+            vec![1, 3, DIMENSIONS],
             vec![1, 2, 768],
-            vec![1, 2 * DIMENSIONS as i64],
+            vec![1, 2 * DIMENSIONS],
         ] {
             let err = mean_pool(&shape, &values, &[1, 1]).unwrap_err();
 
