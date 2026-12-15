@@ -1,4 +1,5 @@
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mlua::{Lua, Result as LuaResult, Table};
@@ -8,13 +9,14 @@ use tokio::runtime::Handle;
 use super::super::browser::Service as BrowserService;
 use super::super::reports::{Recorder, redact_url};
 use super::super::stop::StopSignal;
+use super::cookie_jar::CookieJar;
 
 const DEFAULT_WAIT_FOR_TIMEOUT: Duration = Duration::from_secs(10);
 // A real file download (even a small PDF) routinely takes longer than a DOM
 // change to settle, so `download` gets a longer default than `wait_for`'s.
 const DEFAULT_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// `fyde.browser` — `open`/`wait_for`/`fill`/`click`/`html`/`download`,
+/// `fyde.browser` — `open`/`wait_for`/`fill`/`click`/`html`/`download`/`close`,
 /// backed by [`BrowserService`] (a real webview, see
 /// `browser::driver::BrowserDriver`), so a login flow blocked by a
 /// client-rendered SPA or a JS-driven WAF challenge can drive a real
@@ -34,9 +36,15 @@ const DEFAULT_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
 /// navigation the page makes on its own afterwards (link clicks, redirects,
 /// popups) is gated separately by `browser::driver`'s navigation handlers.
 ///
+/// `close` ends the browser part of a run: it closes the webview and hands
+/// its cookies to `fyde.http`'s jar (`cookie_jar`, tracked in `visited_urls`
+/// so they're saved for the next run too), so a script logs in through the
+/// browser and lists and downloads over plain HTTP in the same run.
+///
 /// A successful `open` also records the page's HTML right after it loads,
 /// under the `browser_open` report entry's `html` field, the way `fyde.http`
 /// records every response body (see `host::http::table`'s doc comment).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn table(
     lua: &Lua,
     browser: Arc<dyn BrowserService>,
@@ -44,6 +52,8 @@ pub(super) fn table(
     runtime: Handle,
     stop: StopSignal,
     allowed_domains: Arc<Vec<String>>,
+    cookie_jar: Arc<CookieJar>,
+    visited_urls: Arc<Mutex<HashSet<String>>>,
 ) -> LuaResult<Table> {
     let out = lua.create_table()?;
 
@@ -186,6 +196,29 @@ pub(super) fn table(
         })?,
     )?;
 
+    let close_browser = browser.clone();
+    let close_runtime = runtime.clone();
+    let close_stop = stop.clone();
+    let close_recorder = recorder.clone();
+    out.set(
+        "close",
+        lua.create_function(move |_, _self: Table| {
+            let result = close_stop.block_on(&close_runtime, close_browser.close())?;
+            match &result {
+                // Never the cookies themselves: they carry the session.
+                Ok(cookies) => {
+                    super::http::adopt_cookies(&cookie_jar, &visited_urls, cookies);
+                    close_recorder.record("browser_close", json!({ "cookies": cookies.len() }));
+                }
+                Err(err) => close_recorder.record(
+                    "error",
+                    json!({ "action": "browser.close", "message": err.to_string() }),
+                ),
+            }
+            result.map(|_| ()).map_err(mlua::Error::external)
+        })?,
+    )?;
+
     out.set(
         "download",
         lua.create_function(
@@ -260,6 +293,8 @@ mod tests {
             runtime.handle().clone(),
             StopSignal::new(),
             allowed_domains(),
+            Arc::default(),
+            Arc::default(),
         )
         .unwrap();
         lua.globals().set("browser", browser_table).unwrap();
@@ -292,6 +327,8 @@ mod tests {
             runtime.handle().clone(),
             StopSignal::new(),
             allowed_domains(),
+            Arc::default(),
+            Arc::default(),
         )
         .unwrap();
         lua.globals().set("browser", browser_table).unwrap();
@@ -325,6 +362,8 @@ mod tests {
             runtime.handle().clone(),
             StopSignal::new(),
             allowed_domains(),
+            Arc::default(),
+            Arc::default(),
         )
         .unwrap();
         lua.globals().set("browser", browser_table).unwrap();
@@ -355,6 +394,8 @@ mod tests {
             runtime.handle().clone(),
             StopSignal::new(),
             allowed_domains(),
+            Arc::default(),
+            Arc::default(),
         )
         .unwrap();
         lua.globals().set("browser", browser_table).unwrap();
@@ -383,6 +424,8 @@ mod tests {
             runtime.handle().clone(),
             StopSignal::new(),
             allowed_domains(),
+            Arc::default(),
+            Arc::default(),
         )
         .unwrap();
         lua.globals().set("browser", browser_table).unwrap();
@@ -407,6 +450,8 @@ mod tests {
             runtime.handle().clone(),
             StopSignal::new(),
             allowed_domains(),
+            Arc::default(),
+            Arc::default(),
         )
         .unwrap();
         lua.globals().set("browser", browser_table).unwrap();
@@ -439,6 +484,8 @@ mod tests {
             runtime.handle().clone(),
             StopSignal::new(),
             allowed_domains(),
+            Arc::default(),
+            Arc::default(),
         )
         .unwrap();
         lua.globals().set("browser", browser_table).unwrap();
@@ -465,6 +512,8 @@ mod tests {
             runtime.handle().clone(),
             StopSignal::new(),
             allowed_domains(),
+            Arc::default(),
+            Arc::default(),
         )
         .unwrap();
         lua.globals().set("browser", browser_table).unwrap();
@@ -491,6 +540,8 @@ mod tests {
             runtime.handle().clone(),
             StopSignal::new(),
             allowed_domains(),
+            Arc::default(),
+            Arc::default(),
         )
         .unwrap();
         lua.globals().set("browser", browser_table).unwrap();
@@ -520,6 +571,8 @@ mod tests {
             runtime.handle().clone(),
             StopSignal::new(),
             allowed_domains(),
+            Arc::default(),
+            Arc::default(),
         )
         .unwrap();
         lua.globals().set("browser", browser_table).unwrap();
@@ -550,6 +603,8 @@ mod tests {
             runtime.handle().clone(),
             StopSignal::new(),
             allowed_domains(),
+            Arc::default(),
+            Arc::default(),
         )
         .unwrap();
         lua.globals().set("browser", browser_table).unwrap();
@@ -589,6 +644,8 @@ mod tests {
             runtime.handle().clone(),
             StopSignal::new(),
             allowed_domains(),
+            Arc::default(),
+            Arc::default(),
         )
         .unwrap();
         lua.globals().set("browser", browser_table).unwrap();
@@ -615,6 +672,8 @@ mod tests {
             runtime.handle().clone(),
             StopSignal::new(),
             allowed_domains(),
+            Arc::default(),
+            Arc::default(),
         )
         .unwrap();
         lua.globals().set("browser", browser_table).unwrap();
@@ -623,5 +682,48 @@ mod tests {
             lua.load(r##"return browser:download("#missing")"##).eval();
 
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn close_hands_the_browsers_cookies_to_fyde_http() {
+        let mut browser = MockService::new();
+        browser.expect_close().times(1).returning(|| {
+            Ok(vec![crate::domains::scrapers::cookies::Cookie {
+                origin: "https://example.com".to_string(),
+                set_cookie: "session=abc; Path=/; Secure; HttpOnly; Domain=example.com".to_string(),
+            }])
+        });
+
+        let runtime = runtime();
+        let lua = Lua::new();
+        let recorder = Arc::new(Recorder::new("didaxis"));
+        let cookie_jar = Arc::new(CookieJar::default());
+        let visited_urls = Arc::new(Mutex::new(HashSet::new()));
+        let browser_table = table(
+            &lua,
+            Arc::new(browser),
+            recorder.clone(),
+            runtime.handle().clone(),
+            StopSignal::new(),
+            allowed_domains(),
+            cookie_jar.clone(),
+            visited_urls.clone(),
+        )
+        .unwrap();
+        lua.globals().set("browser", browser_table).unwrap();
+
+        lua.load("browser:close()").exec().unwrap();
+
+        let matched = cookie_jar.matches("https://www.example.com/invoices");
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].value, "abc");
+        assert_eq!(
+            super::super::export_cookies(&cookie_jar, &visited_urls).len(),
+            1
+        );
+        let entries = recorder.entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].event, "browser_close");
+        assert_eq!(entries[0].value, serde_json::json!({ "cookies": 1 }));
     }
 }

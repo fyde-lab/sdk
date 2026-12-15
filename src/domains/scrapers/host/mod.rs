@@ -264,7 +264,16 @@ pub(super) fn install(lua: &Lua, config: HostConfig) -> Result<Installed> {
     .context("installing fyde.save_document")?;
     fyde.set(
         "browser",
-        browser::table(lua, browser, recorder, runtime, stop, allowed_domains)?,
+        browser::table(
+            lua,
+            browser,
+            recorder,
+            runtime,
+            stop,
+            allowed_domains,
+            cookie_jar.clone(),
+            visited_urls.clone(),
+        )?,
     )
     .context("installing fyde.browser")?;
     fyde.set("helpers", helpers::table(lua)?)

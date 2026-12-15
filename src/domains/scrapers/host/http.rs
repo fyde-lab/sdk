@@ -86,6 +86,25 @@ pub(crate) fn export_cookies(
     cookies
 }
 
+/// Adds the cookies `fyde.browser:close()` handed over (see
+/// `browser::Service::close`) to `jar`, each as if its origin had set it,
+/// and tracks its origin and path as visited, so [`export_cookies`] saves
+/// them for the next run even if `fyde.http` never requests that host.
+pub(super) fn adopt_cookies(
+    jar: &CookieJar,
+    visited_urls: &Mutex<HashSet<String>>,
+    cookies: &[Cookie],
+) {
+    for cookie in cookies {
+        jar.add(cookie.set_cookie.as_str(), cookie.origin.as_str());
+        let path = cookie::Cookie::parse(cookie.set_cookie.as_str())
+            .ok()
+            .and_then(|parsed| parsed.path().map(str::to_string))
+            .unwrap_or_else(|| "/".to_string());
+        track_url(visited_urls, &format!("{}{path}", cookie.origin));
+    }
+}
+
 /// Records `url` (`scheme://host[:port]/path`, userinfo, query and fragment
 /// dropped) into the shared set [`export_cookies`] later uses to know which
 /// hosts and paths to ask the cookie jar about when exporting cookies for the
@@ -1218,6 +1237,33 @@ mod tests {
         assert_eq!(
             scope_of("https://user:hunter2@example.com/login"),
             Some("https://example.com/login".to_string())
+        );
+    }
+
+    #[test]
+    fn adopt_cookies_serves_and_saves_a_handed_over_domain_cookie() {
+        let jar = CookieJar::default();
+        let visited_urls = Mutex::new(HashSet::new());
+
+        adopt_cookies(
+            &jar,
+            &visited_urls,
+            &[Cookie {
+                origin: "https://example.com".to_string(),
+                set_cookie: "sso=abc; Path=/realms/x/; Secure; HttpOnly; Domain=example.com"
+                    .to_string(),
+            }],
+        );
+
+        let matched = jar.matches("https://www.example.com/realms/x/account");
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].value, "abc");
+        assert_eq!(
+            export_cookies(&jar, &visited_urls),
+            vec![Cookie {
+                origin: "https://example.com".to_string(),
+                set_cookie: "sso=abc; Domain=example.com; Path=/realms/x/; Secure".to_string(),
+            }]
         );
     }
 
