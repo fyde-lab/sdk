@@ -182,10 +182,15 @@ pub(crate) enum Change {
     DocumentRenamed {
         name: String,
     },
-    /// Its type and every attribute it now has: one left out is removed.
+    /// Its type, every attribute it now has (one left out is removed) and
+    /// the date it was issued on (`None` for none). `issued_on` came last:
+    /// an older event carries none, but maybe the legacy `issued_on`
+    /// attribute (see `documents::lift_issued_on`).
     DocumentAttributesUpdated {
         r#type: Option<DocumentType>,
         attributes: BTreeMap<String, Attribute>,
+        #[serde(default)]
+        issued_on: Option<String>,
     },
     /// `None` for À classer.
     DocumentMoved {
@@ -531,6 +536,7 @@ mod tests {
             Change::DocumentAttributesUpdated {
                 r#type: Some(DocumentType::Invoice),
                 attributes: BTreeMap::from([("amount".to_string(), Attribute::Integer(42))]),
+                issued_on: Some("2026-01-31".to_string()),
             },
             Change::DocumentMoved {
                 folder_id: Some(Uuid::now_v7()),

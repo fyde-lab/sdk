@@ -16,7 +16,7 @@ use crate::domains::changelog::{
 };
 use crate::domains::folders::{Folder, Service as FoldersService};
 
-use super::attributes::Service as AttributesService;
+use super::attributes::{Service as AttributesService, is_calendar_date};
 use super::chunk;
 use super::classification::{Classification, FiledDocument, Service as ClassificationService};
 use super::embedder::Embedder;
@@ -260,9 +260,18 @@ impl<S: Storage> DocumentsClient<S> {
         self.folders.list().await.context("failed to list folders")
     }
 
-    /// Rejects metadata filed in a folder this device doesn't know, or whose
+    /// Rejects metadata filed in a folder this device doesn't know, issued
+    /// on something other than a `YYYY-MM-DD` calendar date, or whose
     /// attributes aren't valid (see [`AttributesService::check`]).
     async fn check_metadata(&self, metadata: &Metadata) -> Result<()> {
+        if let Some(issued_on) = &metadata.issued_on
+            && !is_calendar_date(issued_on)
+        {
+            return Err(ErrorKind::InvalidAttribute(format!(
+                "the document's issue date {issued_on:?} isn't a YYYY-MM-DD calendar date"
+            ))
+            .into());
+        }
         if let Some(folder_id) = metadata.folder_id
             && !self
                 .folders()
@@ -678,6 +687,7 @@ impl<S: Storage> Service for DocumentsClient<S> {
         // or an invalid attribute fails before embedding.
         metadata.folder_id = request.folder_id;
         metadata.attributes = request.attributes;
+        metadata.issued_on = request.issued_on;
 
         self.check_metadata(&metadata)
             .instrument(tracing::debug_span!("check_metadata"))
@@ -978,12 +988,16 @@ impl<S: Storage> Service for DocumentsClient<S> {
             )
             .await?;
         }
-        if current.r#type != metadata.r#type || current.attributes != metadata.attributes {
+        if current.r#type != metadata.r#type
+            || current.attributes != metadata.attributes
+            || current.issued_on != metadata.issued_on
+        {
             self.publish(
                 id,
                 Change::DocumentAttributesUpdated {
                     r#type: metadata.r#type,
                     attributes: metadata.attributes,
+                    issued_on: metadata.issued_on,
                 },
             )
             .await?;
@@ -1660,6 +1674,7 @@ fn new_metadata(
         size: content.len() as u64,
         checksum,
         language: language::detect(&transcript).map(str::to_string),
+        issued_on: None,
         transcript,
         r#type: None,
         folder_id: None,
@@ -2567,6 +2582,7 @@ mod tests {
             folder_id: None,
             within_folder_id: None,
             attributes: BTreeMap::new(),
+            issued_on: None,
         };
 
         client.upload(request).await.unwrap();
@@ -2612,7 +2628,7 @@ mod tests {
         client
             .update_metadata(Metadata {
                 attributes: attributes.clone(),
-                ..cached
+                ..cached.clone()
             })
             .await
             .unwrap();
@@ -2625,6 +2641,7 @@ mod tests {
                 Change::DocumentAttributesUpdated {
                     r#type: cached.r#type,
                     attributes,
+                    issued_on: cached.issued_on.clone(),
                 }
             )]
         );
@@ -2654,6 +2671,37 @@ mod tests {
                 Change::DocumentAttributesUpdated {
                     r#type: Some(DocumentType::Payslip),
                     attributes: cached.attributes,
+                    issued_on: cached.issued_on,
+                }
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn update_metadata_publishes_a_new_issue_date_as_an_attributes_update() {
+        let cached = super::super::FakeMetadata::new()
+            .with_issued_on(None)
+            .build();
+        let changelog = Arc::new(RecordingChangelog::default());
+        let client = client_moving(cached.clone(), Vec::new(), changelog.clone());
+
+        client
+            .update_metadata(Metadata {
+                issued_on: Some("2026-01-31".to_string()),
+                ..cached.clone()
+            })
+            .await
+            .unwrap();
+
+        let sent = changelog.sent.lock().unwrap();
+        assert_eq!(
+            *sent,
+            vec![(
+                cached.id,
+                Change::DocumentAttributesUpdated {
+                    r#type: cached.r#type,
+                    attributes: cached.attributes,
+                    issued_on: Some("2026-01-31".to_string()),
                 }
             )]
         );
@@ -2697,6 +2745,7 @@ mod tests {
                     Change::DocumentAttributesUpdated {
                         r#type: cached.r#type,
                         attributes,
+                        issued_on: cached.issued_on.clone(),
                     }
                 ),
                 (
@@ -2941,6 +2990,7 @@ mod tests {
                 folder_id: None,
                 attributes: BTreeMap::new(),
                 language: None,
+                issued_on: None,
             },
         };
 
@@ -6576,6 +6626,35 @@ mod tests {
         );
         let mut request = UploadRequest::from_raw("a.pdf", build_pdf("Net a payer"));
         request.attributes = net_pay();
+
+        let err = client.upload(request).await.unwrap_err();
+
+        assert_eq!(err.code(), crate::ErrorCode::InvalidAttribute, "{err}");
+        assert!(changelog.sent.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn upload_publishes_the_issue_date_given() {
+        let changelog = Arc::new(RecordingChangelog::default());
+        let client = client_publishing_to(changelog.clone());
+        let mut request = UploadRequest::from_raw("a.pdf", build_pdf("Facture"));
+        request.issued_on = Some("2026-01-31".to_string());
+
+        client.upload(request).await.unwrap();
+
+        assert_eq!(
+            published_metadata(&changelog).issued_on.as_deref(),
+            Some("2026-01-31")
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_fails_on_an_issue_date_that_isnt_a_calendar_date_before_publishing() {
+        let changelog = Arc::new(RecordingChangelog::default());
+        // Refused before the attributes are even checked.
+        let client = client_checking_with(changelog.clone(), MockAttributesService::new());
+        let mut request = UploadRequest::from_raw("a.pdf", build_pdf("Facture"));
+        request.issued_on = Some("31/01/2026".to_string());
 
         let err = client.upload(request).await.unwrap_err();
 

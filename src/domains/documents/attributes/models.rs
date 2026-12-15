@@ -370,7 +370,7 @@ mod tests {
     fn date_amount_and_select_attributes_serialize_their_value_as_json() {
         let attributes = BTreeMap::from([
             (
-                "issued_on".to_string(),
+                "due_on".to_string(),
                 Attribute::Date("2026-10-15".to_string()),
             ),
             (
@@ -394,7 +394,7 @@ mod tests {
         assert_eq!(
             json,
             serde_json::json!({
-                "issued_on": {"type": "date", "value": "2026-10-15"},
+                "due_on": {"type": "date", "value": "2026-10-15"},
                 "total_amount": {"type": "amount", "value": {"minor_units": 3230, "currency": "EUR"}},
                 "status": {"type": "select", "value": {"selected": "paid", "options": ["paid", "unpaid"]}},
             })

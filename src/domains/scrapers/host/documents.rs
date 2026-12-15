@@ -24,7 +24,8 @@ use crate::domains::documents::{Attribute, Service as DocumentsService, UploadRe
 /// attributes (`attributes`, keyed by name, each value tagged with its type
 /// as it's serialized: `{ type = "date", value = "2026-01-31" }`,
 /// `{ type = "amount", value = { minor_units = 215050, currency = "EUR" } }`):
-/// one the account's definitions refuse fails the call. Everything else
+/// one the account's definitions refuse fails the call) and the date the
+/// document was issued on (`issued_on`, `"YYYY-MM-DD"`). Everything else
 /// (its type and folder) is derived from the document, within `folder_id`
 /// if it's set (the one the user picked when installing the script: see
 /// [`UploadRequest::within_folder_id`]): any other key is ignored. A
@@ -97,11 +98,14 @@ pub(super) fn save_document_fn(
     )
 }
 
-/// Applies the name and attributes a script gave in `fyde.save_document`'s
-/// third argument onto `request`, if it did.
+/// Applies the name, attributes and issue date a script gave in
+/// `fyde.save_document`'s third argument onto `request`, if it did.
 fn apply_upload_fields(lua: &Lua, request: &mut UploadRequest, fields: &Table) -> mlua::Result<()> {
     if let Some(name) = fields.get::<Option<String>>("name")? {
         request.name = Some(name);
+    }
+    if let Some(issued_on) = fields.get::<Option<String>>("issued_on")? {
+        request.issued_on = Some(issued_on);
     }
     if let Some(attributes) = fields.get::<Option<Table>>("attributes")? {
         request.attributes = lua
@@ -224,7 +228,8 @@ mod tests {
     }
 
     #[test]
-    fn save_document_applies_the_proposed_name_and_attributes_and_ignores_any_other_field() {
+    fn save_document_applies_the_proposed_name_issue_date_and_attributes_and_ignores_any_other_field()
+     {
         let id = Uuid::now_v7();
         let mut documents = MockDocumentsService::new();
         documents
@@ -233,6 +238,7 @@ mod tests {
                 *request
                     == UploadRequest {
                         name: Some("January payslip".to_string()),
+                        issued_on: Some("2026-01-31".to_string()),
                         attributes: BTreeMap::from([
                             ("net_pay".to_string(), Attribute::Float(2150.5)),
                             (
@@ -266,6 +272,7 @@ mod tests {
         lua.load(
             r#"save_document("january.pdf", "the pdf content", {
                 name = "January payslip",
+                issued_on = "2026-01-31",
                 type = "payslip",
                 category = "work",
                 subcategory = "payslips",

@@ -22,6 +22,7 @@ pub use defaults::default_attributes;
 #[cfg(test)]
 pub(crate) use models::FakeAttributeDefinition;
 pub use models::{Attribute, AttributeDefinition, AttributeType, SetAttributeRequest};
+pub(crate) use service::is_calendar_date;
 #[cfg(test)]
 pub(crate) use storage::MockStorage;
 pub(crate) use storage::Storage;

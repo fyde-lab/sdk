@@ -46,8 +46,8 @@ impl Storage for SqliteStorage {
             .with_context(|| format!("failed to start saving document {}", document.id))?;
 
         sqlx::query(
-            "INSERT INTO documents (id, name, original_name, content_type, content, checksum, created_at, transcript, type, folder_id, attributes, language)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            "INSERT INTO documents (id, name, original_name, content_type, content, checksum, created_at, transcript, type, folder_id, attributes, language, issued_on)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         )
         .bind(document.id.to_string())
         .bind(&document.metadata.name)
@@ -64,6 +64,7 @@ impl Storage for SqliteStorage {
                 .with_context(|| format!("failed to save document {}", document.id))?,
         )
         .bind(&document.metadata.language)
+        .bind(&document.metadata.issued_on)
         .execute(&mut *tx)
         .await
         .with_context(|| format!("failed to save document {} to local database", document.id))?;
@@ -79,7 +80,7 @@ impl Storage for SqliteStorage {
 
     async fn get_document(&self, id: Uuid) -> Result<Option<Document>> {
         let row = sqlx::query(
-            "SELECT name, original_name, content_type, content, checksum, created_at, transcript, type, folder_id, attributes, language FROM documents WHERE id = ?1",
+            "SELECT name, original_name, content_type, content, checksum, created_at, transcript, type, folder_id, attributes, language, issued_on FROM documents WHERE id = ?1",
         )
         .bind(id.to_string())
         .fetch_optional(&self.pool)
@@ -108,6 +109,7 @@ impl Storage for SqliteStorage {
                 folder_id: folder_from_column(row.get("folder_id")).with_context(context)?,
                 attributes: attributes_from_column(row.get("attributes")).with_context(context)?,
                 language: row.get("language"),
+                issued_on: row.get("issued_on"),
             },
             content,
         }))
@@ -135,7 +137,7 @@ impl Storage for SqliteStorage {
     #[tracing::instrument(level = "debug", skip(self))]
     async fn list_documents(&self, offset: i64, limit: i64) -> Result<Vec<Metadata>> {
         let rows = sqlx::query(
-            "SELECT id, name, original_name, content_type, length(content) AS size, checksum, created_at, transcript, type, folder_id, attributes, language FROM documents
+            "SELECT id, name, original_name, content_type, length(content) AS size, checksum, created_at, transcript, type, folder_id, attributes, language, issued_on FROM documents
              WHERE trashed_at IS NULL
              ORDER BY created_at ASC, id ASC
              LIMIT ?1 OFFSET ?2",
@@ -160,7 +162,7 @@ impl Storage for SqliteStorage {
         limit: i64,
     ) -> Result<Vec<Metadata>> {
         let mut query = QueryBuilder::<Sqlite>::new(
-            "SELECT d.id, d.name, d.original_name, d.content_type, length(d.content) AS size, d.checksum, d.created_at, d.transcript, d.type, d.folder_id, d.attributes, d.language",
+            "SELECT d.id, d.name, d.original_name, d.content_type, length(d.content) AS size, d.checksum, d.created_at, d.transcript, d.type, d.folder_id, d.attributes, d.language, d.issued_on",
         );
         push_matching(&mut query, terms, filters);
 
@@ -383,7 +385,7 @@ impl Storage for SqliteStorage {
 
     async fn get_metadatas(&self, ids: &[Uuid]) -> Result<Vec<Metadata>> {
         let rows = sqlx::query(
-            "SELECT id, name, original_name, content_type, length(content) AS size, checksum, created_at, transcript, type, folder_id, attributes, language FROM documents
+            "SELECT id, name, original_name, content_type, length(content) AS size, checksum, created_at, transcript, type, folder_id, attributes, language, issued_on FROM documents
              WHERE id IN (SELECT value FROM json_each(?1))",
         )
         .bind(ids_to_json(ids).context("failed to fetch the metadata of documents")?)
@@ -435,7 +437,7 @@ impl Storage for SqliteStorage {
 
     async fn get_metadata(&self, id: Uuid) -> Result<Option<Metadata>> {
         let row = sqlx::query(
-            "SELECT id, name, original_name, content_type, length(content) AS size, checksum, created_at, transcript, type, folder_id, attributes, language FROM documents WHERE id = ?1",
+            "SELECT id, name, original_name, content_type, length(content) AS size, checksum, created_at, transcript, type, folder_id, attributes, language, issued_on FROM documents WHERE id = ?1",
         )
         .bind(id.to_string())
         .fetch_optional(&self.pool)
@@ -459,8 +461,8 @@ impl Storage for SqliteStorage {
 
         sqlx::query(
             "UPDATE documents
-             SET name = ?1, original_name = ?2, content_type = ?3, checksum = ?4, created_at = ?5, transcript = ?6, type = ?7, folder_id = ?8, attributes = ?9, language = ?10
-             WHERE id = ?11",
+             SET name = ?1, original_name = ?2, content_type = ?3, checksum = ?4, created_at = ?5, transcript = ?6, type = ?7, folder_id = ?8, attributes = ?9, language = ?10, issued_on = ?11
+             WHERE id = ?12",
         )
         .bind(&metadata.name)
         .bind(&metadata.original_name)
@@ -475,6 +477,7 @@ impl Storage for SqliteStorage {
                 .with_context(|| format!("failed to update document {id} metadata"))?,
         )
         .bind(&metadata.language)
+        .bind(&metadata.issued_on)
         .bind(id.to_string())
         .execute(&mut *tx)
         .await
@@ -564,7 +567,7 @@ impl Storage for SqliteStorage {
 
     async fn list_trashed(&self) -> Result<Vec<(Metadata, i64)>> {
         let rows = sqlx::query(
-            "SELECT id, name, original_name, content_type, length(content) AS size, checksum, created_at, transcript, type, folder_id, attributes, language, trashed_at FROM documents
+            "SELECT id, name, original_name, content_type, length(content) AS size, checksum, created_at, transcript, type, folder_id, attributes, language, issued_on, trashed_at FROM documents
              WHERE trashed_at IS NOT NULL
              ORDER BY trashed_at DESC, id ASC",
         )
@@ -833,6 +836,7 @@ fn metadata_from_row(row: &SqliteRow) -> Result<Metadata> {
         folder_id: folder_from_column(row.get("folder_id")).with_context(context)?,
         attributes: attributes_from_column(row.get("attributes")).with_context(context)?,
         language: row.get("language"),
+        issued_on: row.get("issued_on"),
     })
 }
 
@@ -1485,6 +1489,7 @@ pub(super) mod tests {
                         folder_id: None,
                         attributes: BTreeMap::new(),
                         language: None,
+                        issued_on: None,
                     },
                 },
                 &embeddings(),
@@ -1512,6 +1517,7 @@ pub(super) mod tests {
                     folder_id: None,
                     attributes: BTreeMap::new(),
                     language: None,
+                    issued_on: None,
                 },
             }
         );
@@ -1541,6 +1547,34 @@ pub(super) mod tests {
 
         let reloaded = storage.get_metadata(id).await.unwrap().unwrap();
         assert_eq!(reloaded.language.as_deref(), Some("fr"));
+    }
+
+    #[tokio::test]
+    async fn issued_on_roundtrips_through_save_and_update() {
+        let storage = setup().await;
+        let metadata = FakeMetadata::new()
+            .with_issued_on(Some("2026-01-31"))
+            .build();
+        let document = FakeDocument::new().with_metadata(metadata).build();
+        let id = document.id;
+
+        storage
+            .save_document(&document, &embeddings())
+            .await
+            .unwrap();
+        let saved = storage.get_document(id).await.unwrap().unwrap();
+        assert_eq!(saved.metadata.issued_on.as_deref(), Some("2026-01-31"));
+        let listed = storage.get_metadata(id).await.unwrap().unwrap();
+        assert_eq!(listed.issued_on.as_deref(), Some("2026-01-31"));
+
+        let updated = Metadata {
+            issued_on: None,
+            ..listed
+        };
+        storage.update_metadata(id, &updated, None).await.unwrap();
+
+        let reloaded = storage.get_metadata(id).await.unwrap().unwrap();
+        assert_eq!(reloaded.issued_on, None);
     }
 
     #[tokio::test]
@@ -1592,6 +1626,7 @@ pub(super) mod tests {
                         folder_id: None,
                         attributes: BTreeMap::new(),
                         language: None,
+                        issued_on: None,
                     },
                 },
                 &embeddings(),
@@ -1616,6 +1651,7 @@ pub(super) mod tests {
                         folder_id: None,
                         attributes: BTreeMap::new(),
                         language: None,
+                        issued_on: None,
                     },
                 },
                 &embeddings(),
@@ -1650,6 +1686,7 @@ pub(super) mod tests {
                             folder_id: None,
                             attributes: BTreeMap::new(),
                             language: None,
+                            issued_on: None,
                         },
                     },
                     &embeddings(),
@@ -1743,6 +1780,7 @@ pub(super) mod tests {
                         folder_id: None,
                         attributes: BTreeMap::new(),
                         language: None,
+                        issued_on: None,
                     },
                 },
                 &embeddings(),
@@ -1766,6 +1804,7 @@ pub(super) mod tests {
                     folder_id: None,
                     attributes: BTreeMap::new(),
                     language: None,
+                    issued_on: None,
                 },
                 None,
             )
@@ -1797,6 +1836,7 @@ pub(super) mod tests {
                     folder_id: None,
                     attributes: BTreeMap::new(),
                     language: None,
+                    issued_on: None,
                 },
                 None,
             )
