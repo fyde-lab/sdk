@@ -54,18 +54,33 @@ local function sanitize(name)
   return name
 end
 
+-- French month names (and their usual abbreviations) to their number, for `iso_date`.
+local FRENCH_MONTHS = {
+  janvier = 1, janv = 1, ["février"] = 2, fevrier = 2, ["févr"] = 2, fevr = 2, mars = 3,
+  avril = 4, avr = 4, mai = 5, juin = 6, juillet = 7, juil = 7, ["août"] = 8, aout = 8,
+  septembre = 9, sept = 9, octobre = 10, oct = 10, novembre = 11, nov = 11,
+  ["décembre"] = 12, decembre = 12, ["déc"] = 12, dec = 12,
+}
+
 -- The ISO `YYYY-MM-DD` form of the calendar date `text` starts with (`2025-01-31`, or a
 -- timestamp like `2025-01-31T10:00:00Z`) or is written as day first (`31/01/2025`,
--- `31.01.2025`, `31-01-2025`, `1/2/2025`), else nil: also for a day that doesn't exist. What
--- `fyde.save_document`'s `issued_on` takes, which fails the upload on anything else.
+-- `31.01.2025`, `31-01-2025`, `1/2/2025`, or in French words: `31 janvier 2025`, `1er févr.
+-- 2025`), else nil: also for a day that doesn't exist. What `fyde.save_document`'s `issued_on`
+-- takes, which fails the upload on anything else.
 local function iso_date(text)
   text = trim(text)
   local year, month, day = text:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)")
   if not year then
     day, month, year = text:match("^(%d%d?)[/%.%-](%d%d?)[/%.%-](%d%d%d%d)$")
   end
+  if not year then
+    local word
+    day, word, year = text:match("^(%d%d?)e?r?%s+([%a\128-\255]+)%.?%s+(%d%d%d%d)$")
+    word = word and word:lower():gsub("\195\137", "\195\169"):gsub("\195\155", "\195\187")
+    month = word and FRENCH_MONTHS[word]
+  end
   year, month, day = tonumber(year), tonumber(month), tonumber(day)
-  if not year or month < 1 or month > 12 or day < 1 then
+  if not year or not month or not day or month < 1 or month > 12 or day < 1 then
     return nil
   end
   local leap = (year % 4 == 0 and year % 100 ~= 0) or year % 400 == 0
