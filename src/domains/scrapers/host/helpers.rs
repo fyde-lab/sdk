@@ -126,7 +126,8 @@ mod tests {
             r#"local out = {}
                for i, text in ipairs({ "2025-01-31", " 2025-01-31T10:00:00Z", "31/01/2025",
                  "1.2.2024", "29-02-2024", "29/02/2025", "31/04/2025", "2025-13-01", "janvier",
-                 "" }) do
+                 "", "24 Mars 2025", "1er février 2024", "3 SEPT. 2026", "12 DÉCEMBRE 2025",
+                 "30 février 2024", "5 brumaire 2025" }) do
                  out[i] = fyde.helpers.iso_date(text) or "nil"
                end
                return table.concat(out, " ")"#,
@@ -134,7 +135,8 @@ mod tests {
 
         assert_eq!(
             dates,
-            "2025-01-31 2025-01-31 2025-01-31 2024-02-01 2024-02-29 nil nil nil nil nil"
+            "2025-01-31 2025-01-31 2025-01-31 2024-02-01 2024-02-29 nil nil nil nil nil \
+             2025-03-24 2024-02-01 2026-09-03 2025-12-12 nil nil"
         );
     }
 
