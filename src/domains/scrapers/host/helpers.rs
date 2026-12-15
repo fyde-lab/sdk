@@ -116,6 +116,27 @@ mod tests {
     }
 
     #[test]
+    fn iso_date_reads_iso_and_day_first_dates_and_nothing_else() {
+        let lua = lua("");
+
+        let dates: String = eval(
+            &lua,
+            r#"local out = {}
+               for i, text in ipairs({ "2025-01-31", " 2025-01-31T10:00:00Z", "31/01/2025",
+                 "1.2.2024", "29-02-2024", "29/02/2025", "31/04/2025", "2025-13-01", "janvier",
+                 "" }) do
+                 out[i] = fyde.helpers.iso_date(text) or "nil"
+               end
+               return table.concat(out, " ")"#,
+        );
+
+        assert_eq!(
+            dates,
+            "2025-01-31 2025-01-31 2025-01-31 2024-02-01 2024-02-29 nil nil nil nil nil"
+        );
+    }
+
+    #[test]
     fn sanitize_makes_a_safe_file_name() {
         let lua = lua("");
 
