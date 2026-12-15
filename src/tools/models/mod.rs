@@ -99,30 +99,6 @@ pub(crate) const GLINER2_5_MULTI_TOKENIZER: Model = Model {
     sha256: "c62446df87ae18ec98b133f8f84fc449a07cc89bbf8ef192a4cb5f9c53777a7a",
 };
 
-/// PP-OCRv5 mobile text detection (Apache-2.0): where the lines of text are
-/// on a page image (see `documents::transcript::ocr`).
-pub(crate) const PP_OCRV5_MOBILE_DET: Model = Model {
-    name: "pp-ocrv5-mobile-det.onnx",
-    url: concat!(
-        "https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_det_onnx/resolve/",
-        "e6f4fa85f00e168c862bc462aebca69eef9b3d3d/inference.onnx"
-    ),
-    size: 4_826_518,
-    sha256: "a431985659dc921974177a95adcfbb90fd9e51989a5e04d70d0b75f597b6e61d",
-};
-
-/// PP-OCRv5 mobile Latin text recognition (Apache-2.0): the text of each
-/// line [`PP_OCRV5_MOBILE_DET`] finds. Its dictionary is embedded in the SDK.
-pub(crate) const LATIN_PP_OCRV5_MOBILE_REC: Model = Model {
-    name: "latin-pp-ocrv5-mobile-rec.onnx",
-    url: concat!(
-        "https://huggingface.co/PaddlePaddle/latin_PP-OCRv5_mobile_rec_onnx/resolve/",
-        "89d3a50e2c27e2e7cceeab0e944c25c807d5db4f/inference.onnx"
-    ),
-    size: 8_042_023,
-    sha256: "7888113072263cb471b93f66dd5e2ad70548dc526fa1ace760d0d973dd121498",
-};
-
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a download may go without receiving a byte before it fails.
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
@@ -1169,8 +1145,6 @@ mod tests {
             GLINER2_5_MULTI_ENCODER,
             GLINER2_5_MULTI_BOUNDARY,
             GLINER2_5_MULTI_TOKENIZER,
-            PP_OCRV5_MOBILE_DET,
-            LATIN_PP_OCRV5_MOBILE_REC,
         ];
 
         for model in registry {

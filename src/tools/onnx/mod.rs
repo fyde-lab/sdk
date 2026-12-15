@@ -44,12 +44,12 @@ pub(crate) fn tokenizer(path: &Path) -> Result<Tokenizer> {
 static RUNNING: Mutex<()> = Mutex::new(());
 
 /// Runs `inference` (one run of an on-device model: an embedding, a GLiNER
-/// window, an OCR page) once no other model is running in this process, so
-/// they take turns rather than run side by side. Each already caps its own
-/// threads to half the cores (at most four): side by side, the embedder,
-/// GLiNER and OCR would take as many cores again each, during a scraper
-/// run's uploads, say. One run is short (at most a page or a window), so a
-/// search's query waits behind one at most. Process-wide on purpose, since
+/// window) once no other model is running in this process, so they take
+/// turns rather than run side by side. Each already caps its own threads to
+/// half the cores (at most four): side by side, the embedder and GLiNER
+/// would take as many cores again each, during a scraper run's uploads, say.
+/// One run is short (at most a window), so a search's query waits behind
+/// one at most. Process-wide on purpose, since
 /// the cores are: every [`crate::Client`] in the process shares it.
 pub(crate) fn exclusively<T>(inference: impl FnOnce() -> T) -> T {
     // A run that panicked leaves nothing to repair: the lock guards no data.
@@ -59,7 +59,7 @@ pub(crate) fn exclusively<T>(inference: impl FnOnce() -> T) -> T {
 
 /// Loads the shared ONNX Runtime library, once: `ort` would otherwise load it
 /// lazily on its first call and panic if it's missing. [`session`] calls it;
-/// so must anything building its own sessions (`oar-ocr`'s), first.
+/// so must anything building its own sessions, first.
 #[cfg(ort_load_dynamic)]
 pub(crate) fn load_runtime() -> Result<()> {
     let path = runtime_library_path(std::env::var_os("ORT_DYLIB_PATH"));

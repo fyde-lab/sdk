@@ -7,7 +7,7 @@
 }:
 
 let
-  # Any rustc >= 1.95 (oar-ocr's MSRV) builds the crate.
+  # Keep on the same version as `rust-toolchain.toml`.
   rustToolchain = pkgs.rust-bin.stable."1.98.1".default.override {
     extensions = [ "rust-src" "clippy" "rustfmt" "rust-analyzer" ];
   };

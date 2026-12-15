@@ -93,9 +93,8 @@ pub struct BackgroundJobs {
     /// it).
     pub sync: bool,
     /// Whether `Client::init` starts downloading and loading the embedding
-    /// and OCR models (see [`ClientConfig::models_dir`]) in the background.
-    /// Off, each one is downloaded and loaded the first time it's needed (an
-    /// upload or sync for the embedding model, a scanned upload for OCR),
+    /// model (see [`ClientConfig::models_dir`]) in the background. Off, it's
+    /// downloaded and loaded the first time it's needed (an upload or sync),
     /// which then waits for it.
     pub model_preloading: bool,
     /// Whether `Client::init` starts drawing every cached document's
@@ -258,7 +257,6 @@ impl Client {
         let channel = lazy_channel(config.url).context("failed to set up the server channel")?;
         let models = Arc::new(tools::models::ModelStore::new(config.models_dir));
         let embedder = domains::documents::init_embedder(models.clone());
-        let ocr = domains::documents::init_ocr(models.clone());
         // Not preloaded: loaded when a scraper run sets up, or by the first
         // upload needing it, then unloaded once unused for a while.
         let span_finder = domains::documents::init_span_finder(
@@ -268,12 +266,11 @@ impl Client {
                 .unwrap_or(DEFAULT_ATTRIBUTE_MODEL_IDLE_TIMEOUT),
         );
         // Downloaded and loaded as soon as the app starts (unless turned
-        // off), so their first use (an upload or sync for the embedding
-        // model, a scanned upload for OCR) doesn't wait for them.
+        // off), so its first use (an upload or sync) doesn't wait for it.
         let jobs = config.background_jobs;
         let model_loading = jobs
             .model_preloading
-            .then(|| domains::documents::start_model_loading(embedder.clone(), ocr.clone()));
+            .then(|| domains::documents::start_model_loading(embedder.clone()));
         // Shared by uploads (which fill it), the sync job (which empties
         // it) and logout (which clears it).
         let embedding_cache = domains::documents::init_embedding_cache();
@@ -335,7 +332,6 @@ impl Client {
             embedder,
             embedding_cache.clone(),
             folders.clone(),
-            ocr,
             span_finder.clone(),
             config.on_document_change,
         );

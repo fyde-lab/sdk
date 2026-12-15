@@ -24,7 +24,7 @@ use super::extraction::Service as ExtractionService;
 use super::language;
 use super::storage::{FacetField, Storage, StoredThumbnail, UNFILED};
 use super::thumbnail;
-use super::transcript::{self, Ocr, PAGE_SEPARATOR};
+use super::transcript::{self, PAGE_SEPARATOR};
 use super::{
     CachedEmbeddings, ChunkEmbedding, DEFAULT_BIN_RETENTION_DAYS, Document, DocumentEmbeddings,
     EmbeddingCache, EmbeddingKey, FacetCount, Indexer, MAX_BIN_RETENTION_DAYS, Metadata,
@@ -89,8 +89,6 @@ pub(super) struct DocumentsClient<S: Storage> {
     classifier: Arc<dyn ClassificationService>,
     /// The folders documents are filed in.
     folders: Arc<dyn FoldersService>,
-    /// What reads uploads' scanned pages.
-    ocr: Arc<dyn Ocr>,
     /// What reads uploads' attributes.
     extractor: Arc<dyn ExtractionService>,
     /// When embedding an upload last failed (see [`UPLOAD_EMBED_RETRY_AFTER`]).
@@ -191,8 +189,8 @@ impl<S: Storage> DocumentsClient<S> {
     /// documents through, `embedder` to embed uploads' and searches' text,
     /// `cache` to hand uploads' embeddings over to `indexer`, `classifier`
     /// to classify uploads, `folders` to check the folders documents are
-    /// moved to and count documents per folder, `ocr` to read uploads'
-    /// scanned pages, and `extractor` to read their attributes.
+    /// moved to and count documents per folder, and `extractor` to read
+    /// uploads' attributes.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         storage: S,
@@ -204,7 +202,6 @@ impl<S: Storage> DocumentsClient<S> {
         cache: Arc<dyn EmbeddingCache>,
         classifier: Arc<dyn ClassificationService>,
         folders: Arc<dyn FoldersService>,
-        ocr: Arc<dyn Ocr>,
         extractor: Arc<dyn ExtractionService>,
     ) -> Self {
         Self {
@@ -217,7 +214,6 @@ impl<S: Storage> DocumentsClient<S> {
             cache,
             classifier,
             folders,
-            ocr,
             extractor,
             embed_failed_at: Mutex::new(None),
             uploads_in_flight: UploadsInFlight::default(),
@@ -226,72 +222,16 @@ impl<S: Storage> DocumentsClient<S> {
 }
 
 impl<S: Storage> DocumentsClient<S> {
-    /// The transcript of the PDF `content`: each page's text layer when it's
-    /// usable (see [`transcript::PageText::is_usable`]), else the page is
-    /// rendered and read by OCR, one at a time. OCR never fails an upload:
-    /// without its models, or for a page it fails to read or finds no text
-    /// on, the page keeps its text layer (logged at warn). The text layer
-    /// and rendering run on the blocking pool.
+    /// The transcript of the PDF `content`: each page's text layer (a scan
+    /// has none: only what its text layer holds, if anything), read on the
+    /// blocking pool.
     async fn transcribe(&self, content: &[u8]) -> Result<String> {
-        let content: Arc<[u8]> = Arc::from(content);
-        let pages = {
-            let content = content.clone();
-            tokio::task::spawn_blocking(move || transcript::text_layers(&content))
-                .await
-                .context("the text layer task failed")?
-                .context("failed to read the text layer of its pages")?
-        };
-        let scanned: Vec<usize> = (0..pages.len())
-            .filter(|&index| !pages[index].is_usable())
-            .collect();
-        let mut texts: Vec<String> = pages.into_iter().map(|page| page.text).collect();
-        if scanned.is_empty() {
-            return Ok(texts.join(PAGE_SEPARATOR));
-        }
-
-        if let Err(err) = self.ocr.load().await {
-            tracing::warn!(
-                code = ?err.code(),
-                pages = scanned.len(),
-                "keeping the text layer of scanned pages, OCR is unavailable: {err}"
-            );
-            return Ok(texts.join(PAGE_SEPARATOR));
-        }
-        for index in scanned {
-            match self
-                .read_page(&content, index)
-                .instrument(tracing::debug_span!("ocr_page", index))
-                .await
-            {
-                Ok(Some(text)) if !text.trim().is_empty() => texts[index] = text,
-                Ok(_) => {}
-                Err(err) => tracing::warn!(
-                    code = ?err.code(),
-                    index,
-                    "keeping the text layer of a scanned page OCR failed to read: {err}"
-                ),
-            }
-        }
-        Ok(texts.join(PAGE_SEPARATOR))
-    }
-
-    /// The OCR'd text of the 0-based page `index` of the PDF `content`,
-    /// `None` for a blank page.
-    async fn read_page(&self, content: &Arc<[u8]>, index: usize) -> Result<Option<String>> {
-        let content = content.clone();
-        let Some(image) =
-            tokio::task::spawn_blocking(move || transcript::render_page(&content, index))
-                .await
-                .context("the page rendering task failed")?
-                .with_context(|| format!("failed to render page {index}"))?
-        else {
-            return Ok(None);
-        };
-        self.ocr
-            .read(image)
+        let content = content.to_vec();
+        let pages = tokio::task::spawn_blocking(move || transcript::text_layers(&content))
             .await
-            .with_context(|| format!("failed to read page {index}"))
-            .map(Some)
+            .context("the text layer task failed")?
+            .context("failed to read the text layer of its pages")?;
+        Ok(pages.join(PAGE_SEPARATOR))
     }
 
     /// Records an upload of the content whose [`checksum`] is `checksum` as
@@ -1792,27 +1732,23 @@ fn new_metadata(
     }
 }
 
-/// The background tasks [`start_model_loading`] starts, aborted when dropped
+/// The background task [`start_model_loading`] starts, aborted when dropped
 /// (a cancelled download leaves no partial file behind).
-pub(crate) struct ModelLoading(Vec<tokio::task::AbortHandle>);
+pub(crate) struct ModelLoading(tokio::task::AbortHandle);
 
 impl Drop for ModelLoading {
     fn drop(&mut self) {
-        for task in &self.0 {
-            task.abort();
-        }
+        self.0.abort();
     }
 }
 
-/// Starts loading the models `embedder` and `ocr` run (downloading them
-/// first if needed), each on its own task so they're fetched in parallel
-/// and their first use doesn't wait minutes for them. A failure is only
-/// logged: the model's first use tries again.
-pub(crate) fn start_model_loading(embedder: Arc<dyn Embedder>, ocr: Arc<dyn Ocr>) -> ModelLoading {
-    ModelLoading(vec![
-        spawn_model_loading("embedding", async move { embedder.load().await }),
-        spawn_model_loading("OCR", async move { ocr.load().await }),
-    ])
+/// Starts loading the model `embedder` runs (downloading it first if
+/// needed) on its own task, so its first use doesn't wait minutes for it.
+/// A failure is only logged: the model's first use tries again.
+pub(crate) fn start_model_loading(embedder: Arc<dyn Embedder>) -> ModelLoading {
+    ModelLoading(spawn_model_loading("embedding", async move {
+        embedder.load().await
+    }))
 }
 
 /// Runs `load`, which loads the `model` model, on its own task, logging its
@@ -2103,7 +2039,6 @@ mod tests {
     use super::super::extraction::MockService as MockExtractionService;
     use super::super::models::{FakeCachedEmbeddings, FakeChunkEmbedding, FakeDocumentEmbeddings};
     use super::super::storage::MockStorage;
-    use super::super::transcript::MockOcr;
     use super::super::transcript::tests::{build_pdf, build_pdf_from, text_at};
     use super::super::{Attribute, DocumentType};
     use super::super::{
@@ -2143,17 +2078,6 @@ mod tests {
             .expect_embed_passages()
             .returning(|_| Err(ErrorKind::ModelDownloadStatus(503).into()));
         Arc::new(embedder)
-    }
-
-    /// A classifier whose every call panics: for tests that never classify
-    /// an upload.
-    /// An [`Ocr`] whose models can't be loaded: an upload's scanned pages
-    /// keep their text layer, as on a device without them.
-    fn no_ocr() -> Arc<dyn Ocr> {
-        let mut ocr = MockOcr::new();
-        ocr.expect_load()
-            .returning(|| Err(ErrorKind::ModelNotDownloaded("ocr".to_string()).into()));
-        Arc::new(ocr)
     }
 
     /// An extractor finding no attribute in any upload.
@@ -2225,7 +2149,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            no_ocr(),
             finding_no_attributes(),
         );
 
@@ -2379,7 +2302,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            no_ocr(),
             finding_no_attributes(),
         );
 
@@ -2434,7 +2356,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            no_ocr(),
             finding_no_attributes(),
         );
 
@@ -2489,7 +2410,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            no_ocr(),
             extractor,
         )
     }
@@ -2670,7 +2590,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            no_ocr(),
             finding_no_attributes(),
         );
 
@@ -2694,7 +2613,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            no_ocr(),
             finding_no_attributes(),
         );
 
@@ -2731,7 +2649,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            no_ocr(),
             finding_no_attributes(),
         );
 
@@ -2765,7 +2682,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            no_ocr(),
             finding_no_attributes(),
         );
         let metadata = super::super::FakeMetadata::new()
@@ -2944,7 +2860,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            no_ocr(),
             finding_no_attributes(),
         );
         let metadata = super::super::FakeMetadata::new().with_folder(None).build();
@@ -2968,7 +2883,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             folders_listing(vec![FakeFolder::new().build()]),
-            no_ocr(),
             finding_no_attributes(),
         );
         let metadata = super::super::FakeMetadata::new()
@@ -3004,7 +2918,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             folders_listing(folders),
-            no_ocr(),
             finding_no_attributes(),
         )
     }
@@ -3096,7 +3009,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            no_ocr(),
             finding_no_attributes(),
         );
 
@@ -3148,7 +3060,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            no_ocr(),
             finding_no_attributes(),
         );
 
@@ -3180,7 +3091,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            no_ocr(),
             finding_no_attributes(),
         );
 
@@ -3229,7 +3139,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            no_ocr(),
             finding_no_attributes(),
         );
 
@@ -3266,7 +3175,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            no_ocr(),
             finding_no_attributes(),
         );
 
@@ -3295,7 +3203,6 @@ mod tests {
                 unused_cache(),
                 unused_classifier(),
                 no_folders(),
-                no_ocr(),
                 finding_no_attributes(),
             );
 
@@ -3404,7 +3311,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             folders_listing(vec![folder.clone()]),
-            no_ocr(),
             finding_no_attributes(),
         );
 
@@ -3440,7 +3346,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            no_ocr(),
             finding_no_attributes(),
         );
 
@@ -3538,7 +3443,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            no_ocr(),
             finding_no_attributes(),
         );
 
@@ -3652,7 +3556,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            no_ocr(),
             finding_no_attributes(),
         )
     }
@@ -4134,7 +4037,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             folders_listing(vec![folder.clone()]),
-            no_ocr(),
             finding_no_attributes(),
         )
         .search_facets(" impôts ", &filters)
@@ -4210,7 +4112,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            no_ocr(),
             finding_no_attributes(),
         );
 
@@ -4237,7 +4138,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            no_ocr(),
             finding_no_attributes(),
         );
 
@@ -4257,7 +4157,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            no_ocr(),
             finding_no_attributes(),
         );
 
@@ -4293,7 +4192,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            no_ocr(),
             finding_no_attributes(),
         )
     }
@@ -4375,7 +4273,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            no_ocr(),
             finding_no_attributes(),
         )
     }
@@ -5051,7 +4948,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            no_ocr(),
             finding_no_attributes(),
         );
 
@@ -5268,7 +5164,6 @@ mod tests {
             Arc::new(cache),
             classifier_returning(Classification::default(), 1),
             no_folders(),
-            no_ocr(),
             finding_no_attributes(),
         );
 
@@ -5313,7 +5208,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            no_ocr(),
             finding_no_attributes(),
         );
 
@@ -5342,7 +5236,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            no_ocr(),
             finding_no_attributes(),
         );
 
@@ -5378,7 +5271,6 @@ mod tests {
             Arc::new(cache),
             classifier_returning(Classification::default(), 1),
             no_folders(),
-            no_ocr(),
             finding_no_attributes(),
         );
 
@@ -5421,7 +5313,6 @@ mod tests {
             Arc::new(cache),
             classifier_returning(Classification::default(), 1),
             no_folders(),
-            no_ocr(),
             finding_no_attributes(),
         );
 
@@ -5476,7 +5367,6 @@ mod tests {
             Arc::new(cache),
             classifier_returning(Classification::default(), 1),
             no_folders(),
-            no_ocr(),
             finding_no_attributes(),
         );
         let upload = |text| client.upload(UploadRequest::from_raw("a.pdf", build_pdf(text)));
@@ -5540,7 +5430,6 @@ mod tests {
             Arc::new(cache),
             classifier,
             folders_listing(folders),
-            no_ocr(),
             finding_no_attributes(),
         )
     }
@@ -5856,7 +5745,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             folders_listing(tree.all.clone()),
-            no_ocr(),
             finding_no_attributes(),
         );
 
@@ -6013,7 +5901,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             folders_listing(vec![FakeFolder::new().build()]),
-            no_ocr(),
             finding_no_attributes(),
         );
 
@@ -6090,7 +5977,6 @@ mod tests {
             Arc::new(cache),
             classifier_returning(Classification::default(), 1),
             no_folders(),
-            no_ocr(),
             finding_no_attributes(),
         );
         let id = client
@@ -6392,7 +6278,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            Arc::new(MockOcr::new()),
             finding_no_attributes(),
         )
     }
@@ -6672,46 +6557,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn transcribe_keeps_a_usable_text_layer_without_touching_ocr() {
-        // `MockOcr` panics on any call.
-        let client = transcribing_client(MockOcr::new());
-        let pdf = build_pdf_from(&[text_at(100, 700, 12, DIGITAL_PAGE)], 0);
-
-        let transcript = client.transcribe(&pdf).await.unwrap();
-
-        assert_eq!(transcript, DIGITAL_PAGE);
-    }
-
-    #[tokio::test]
-    async fn transcribe_reads_a_scanned_page_with_ocr() {
-        let mut ocr = MockOcr::new();
-        ocr.expect_load().times(1).returning(|| Ok(()));
-        ocr.expect_read()
-            .times(1)
-            .withf(|page| {
-                page.width > 0 && page.rgb.len() == (page.width * page.height * 3) as usize
-            })
-            .returning(|_| Ok("Facture lue par OCR".to_string()));
-        let client = transcribing_client(ocr);
-        // Too few letters to be the page's text: a page number over a scan.
-        let pdf = build_pdf_from(&[text_at(100, 700, 12, "Page 1")], 0);
-
-        let transcript = client.transcribe(&pdf).await.unwrap();
-
-        assert_eq!(transcript, "Facture lue par OCR");
-    }
-
-    #[tokio::test]
-    async fn transcribe_only_reads_the_scanned_pages() {
-        let mut ocr = MockOcr::new();
-        ocr.expect_load().times(1).returning(|| Ok(()));
-        ocr.expect_read()
-            .times(1)
-            .returning(|_| Ok("scanned".to_string()));
-        let client = transcribing_client(ocr);
+    async fn transcribe_reads_each_page_text_layer() {
+        let client = transcribing_client();
         let pdf = build_pdf_from(
             &[
-                text_at(100, 700, 12, DIGITAL_PAGE),
+                text_at(100, 700, 12, "Facture du 06/08/2022, montant 42 euros"),
                 text_at(100, 700, 12, "Page 2"),
             ],
             0,
@@ -6719,52 +6569,15 @@ mod tests {
 
         let transcript = client.transcribe(&pdf).await.unwrap();
 
-        assert_eq!(transcript, format!("{DIGITAL_PAGE}{PAGE_SEPARATOR}scanned"));
-    }
-
-    #[tokio::test]
-    async fn transcribe_keeps_the_text_layer_when_ocr_is_unavailable() {
-        let client = transcribing_client_with(no_ocr());
-        let pdf = build_pdf_from(&[text_at(100, 700, 12, "Page 1")], 0);
-
-        let transcript = client.transcribe(&pdf).await.unwrap();
-
-        assert_eq!(transcript, "Page 1");
-    }
-
-    #[tokio::test]
-    async fn transcribe_keeps_the_text_layer_of_a_page_ocr_fails_on_or_finds_nothing_on() {
-        let mut ocr = MockOcr::new();
-        ocr.expect_load().times(1).returning(|| Ok(()));
-        let mut reads = 0;
-        ocr.expect_read().times(2).returning(move |_| {
-            reads += 1;
-            if reads == 1 {
-                Err(ErrorKind::ModelNotDownloaded("ocr".to_string()).into())
-            } else {
-                Ok("  \n ".to_string())
-            }
-        });
-        let client = transcribing_client(ocr);
-        let pdf = build_pdf_from(
-            &[
-                text_at(100, 700, 12, "Page 1"),
-                text_at(100, 700, 12, "Page 2"),
-            ],
-            0,
+        assert_eq!(
+            transcript,
+            format!("Facture du 06/08/2022, montant 42 euros{PAGE_SEPARATOR}Page 2")
         );
-
-        let transcript = client.transcribe(&pdf).await.unwrap();
-
-        assert_eq!(transcript, format!("Page 1{PAGE_SEPARATOR}Page 2"));
     }
 
     #[tokio::test]
-    async fn transcribe_skips_ocr_on_a_blank_page() {
-        let mut ocr = MockOcr::new();
-        ocr.expect_load().times(1).returning(|| Ok(()));
-        // No `read`: a blank page has nothing to read.
-        let client = transcribing_client(ocr);
+    async fn transcribe_of_a_page_without_text_is_empty() {
+        let client = transcribing_client();
         let pdf = build_pdf_from(&[Vec::new()], 0);
 
         let transcript = client.transcribe(&pdf).await.unwrap();
@@ -6774,22 +6587,15 @@ mod tests {
 
     #[tokio::test]
     async fn transcribe_fails_on_an_unreadable_pdf() {
-        let client = transcribing_client(MockOcr::new());
+        let client = transcribing_client();
 
         let err = client.transcribe(b"not a pdf").await.unwrap_err();
 
         assert_eq!(err.code(), ErrorCode::UnreadablePdf);
     }
 
-    /// A page whose text layer is its text.
-    const DIGITAL_PAGE: &str = "Facture du 06/08/2022, montant 42 euros";
-
-    /// A client only `transcribe` is called on, reading scans with `ocr`.
-    fn transcribing_client(ocr: MockOcr) -> DocumentsClient<MockStorage> {
-        transcribing_client_with(Arc::new(ocr))
-    }
-
-    fn transcribing_client_with(ocr: Arc<dyn Ocr>) -> DocumentsClient<MockStorage> {
+    /// A client only `transcribe` is called on.
+    fn transcribing_client() -> DocumentsClient<MockStorage> {
         DocumentsClient::new(
             MockStorage::new(),
             Arc::new(RecordingChangelog::default()),
@@ -6800,7 +6606,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            ocr,
             finding_no_attributes(),
         )
     }
@@ -6833,7 +6638,6 @@ mod tests {
                 1,
             ),
             no_folders(),
-            no_ocr(),
             Arc::new(extractor),
         )
     }
@@ -6954,7 +6758,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            no_ocr(),
             Arc::new(extractor),
         );
 
@@ -6990,7 +6793,6 @@ mod tests {
             unused_cache(),
             unused_classifier(),
             no_folders(),
-            no_ocr(),
             Arc::new(extractor),
         )
     }
@@ -7124,50 +6926,24 @@ mod tests {
         assert!(published_metadata(&changelog).attributes.is_empty());
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
-    async fn start_model_loading_loads_the_embedding_and_ocr_models_in_parallel() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::time::{Duration, Instant};
-
-        // Each load reports whether the others started while it was still
-        // running: one after the other, none would see them all.
-        let started = Arc::new(AtomicUsize::new(0));
-        let (report, reports) = std::sync::mpsc::channel();
-        let load = move || {
-            let started = started.clone();
-            let report = Mutex::new(report.clone());
-            move || {
-                started.fetch_add(1, Ordering::SeqCst);
-                let deadline = Instant::now() + Duration::from_secs(5);
-                while started.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                let saw_all = started.load(Ordering::SeqCst) == 2;
-                report.lock().unwrap().send(saw_all).unwrap();
-            }
-        };
+    #[tokio::test]
+    async fn start_model_loading_loads_the_embedding_model() {
+        let (loaded, was_loaded) = tokio::sync::oneshot::channel();
+        let loaded = Mutex::new(Some(loaded));
         let mut embedder = MockEmbedder::new();
-        let embedding = load();
         embedder.expect_load().times(1).returning(move || {
-            embedding();
-            Ok(())
-        });
-        let mut ocr = MockOcr::new();
-        let ocr_load = load();
-        ocr.expect_load().times(1).returning(move || {
-            ocr_load();
+            if let Some(loaded) = loaded.lock().unwrap().take() {
+                loaded.send(()).unwrap();
+            }
             Ok(())
         });
 
-        // GLiNER isn't among them: only scraper runs load it.
-        let _loading = start_model_loading(Arc::new(embedder), Arc::new(ocr));
+        // GLiNER isn't preloaded: only scraper runs and uploads load it.
+        let _loading = start_model_loading(Arc::new(embedder));
 
-        let saw_all = tokio::task::spawn_blocking(move || {
-            let timeout = Duration::from_secs(10);
-            [(); 2].map(|()| reports.recv_timeout(timeout))
-        })
-        .await
-        .unwrap();
-        assert_eq!(saw_all, [Ok(true), Ok(true)]);
+        tokio::time::timeout(std::time::Duration::from_secs(10), was_loaded)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

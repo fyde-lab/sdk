@@ -314,7 +314,6 @@ mod tests {
     use super::super::extraction::{MockService as MockExtractor, Service as ExtractionService};
     use super::super::service::{DocumentIndexer, DocumentsClient};
     use super::super::storage_sqlite::tests::stored_embeddings;
-    use super::super::transcript::MockOcr;
     use super::super::transcript::tests::build_pdf_pages;
     use super::super::{
         ChangelogEvent, Document, EmbeddingCache as _, FakeDocument, FakeMetadata, Indexer as _,
@@ -638,7 +637,6 @@ mod tests {
             Arc::new(MemoryEmbeddingCache::new(0)),
             Arc::new(MockClassifier::new()),
             no_folders(),
-            Arc::new(MockOcr::new()),
             Arc::new(MockExtractor::new()),
         );
         let text = "combien j'ai payé au fisc l'an dernier";
@@ -790,7 +788,6 @@ mod tests {
             Arc::new(classifier),
             no_folders(),
             // Every page has a text layer.
-            Arc::new(MockOcr::new()),
             finding_no_attributes(),
         );
         // Pages are never chunked together.

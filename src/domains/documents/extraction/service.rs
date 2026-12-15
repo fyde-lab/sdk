@@ -1667,7 +1667,7 @@ mod tests {
 
     #[test]
     fn amounts_with_non_ascii_digits_are_no_amount() {
-        // Full-width digits, as OCR can read them, or other scripts'.
+        // Full-width digits, or other scripts'.
         assert_eq!(euro_amount("1\u{ff12}3,45 €"), None);
         assert_eq!(euro_amount("\u{ff11}\u{ff12} €"), None);
         assert_eq!(euro_amount("12,\u{ff15}0 €"), None);

@@ -18,11 +18,11 @@ cargo clippy --workspace --all-targets -- -D warnings  # CI: this + cargo fmt --
 xvfb-run -a cargo test -p fyde-browser-wry -- --ignored  # the real wry webview (needs a display)
 FYDE_PROTO_DIR=../server/protos cargo build  # without buf / network
 RUSTFLAGS="--cfg tokio_unstable" cargo build --features tokio-console  # tokio-console on 127.0.0.1:6669
-FYDE_TEST_MODELS_DIR=/some/dir cargo test -- --ignored multilingual_e5  # real-model tests (also: gliner2_5, pp_ocrv5)
+FYDE_TEST_MODELS_DIR=/some/dir cargo test -- --ignored multilingual_e5  # real-model tests (also: gliner2_5)
 ```
 
 - Dev shell: `shell.nix` via direnv. Rust **1.98.1**, pinned by `rust-toolchain.toml` (keep
-  `shell.nix` and the toolchain file on the same version, at least `oar-ocr`'s MSRV 1.95),
+  `shell.nix` and the toolchain file on the same version),
   `protobuf`, `dbus` (the Secret Service keyring), and the `webkitgtk`/`gtk3` that
   `fyde-browser-wry`'s `wry` needs (not `fyde-sdk` itself). No `cmake`/`bindgen`.
 - `build.rs` runs `buf export` (needs `buf` + network) unless `FYDE_PROTO_DIR` is set. On
@@ -85,9 +85,9 @@ encrypts/decrypts, storage adapters (`storage_sqlite.rs`, `SqliteClient`) only r
   inside it). They land there only through `ModelStore::ensure`, which checks size + SHA-256 and
   then renames the file into place. Pin new models to a fixed revision, never a branch.
   `Client::init` never waits on a download: `documents::start_model_loading` loads the embedding
-  and OCR models in the background. GLiNER is never preloaded: a scraper run's setup or the first
+  model in the background. GLiNER is never preloaded: a scraper run's setup or the first
   upload loads it, and it's unloaded once idle (`gliner.rs`). Unit tests that `init` a `Client`
-  pass a regular file as `models_dir`. Every model run (a session's `run`, OCR's `predict`) goes
+  pass a regular file as `models_dir`. Every model run (a session's `run`) goes
   through `tools::onnx::exclusively`, so models take turns instead of each taking its threads.
 - Every `reqwest` client starts from `tools::http::client_builder` (rustls on `ring`). Keep
   `rustls`' default features off everywhere, or `aws-lc-rs` and its slow C build come back.
@@ -165,8 +165,8 @@ methods, used behind `Arc<dyn Service>`), `models.rs`, `service.rs` and adapters
   the server: the defaults are compiled in (`defaults.rs`, public as `default_attributes`, the
   one list clients and extraction use), the user's own ones (at most 100, never a default's
   name) are `AttributeDefined`/`AttributeRemoved` events, keyed by name, applied to the local
-  `custom_attributes` table), `transcript/` (PDF text
-  layer via `hayro`, OCR via `oar-ocr` for scanned pages; OCR never fails an upload),
+  `custom_attributes` table), `transcript/` (each page's PDF text
+  layer via `hayro`; no OCR, so a scan has only whatever text layer it carries),
   `language.rs` (the transcript's language as ISO 639-1, via `whatlang`, set once at upload in
   `Metadata::language`), `classification/` (zero-shot type + content-based folder guess), `extraction/` (attribute
   values by `DocumentType`, found by GLiNER2.5 multi from English labels whatever the language,
@@ -259,8 +259,8 @@ methods, used behind `Arc<dyn Service>`), `models.rs`, `service.rs` and adapters
 ### On-device models and ONNX Runtime
 
 `tools::models` is the pinned registry and `ModelStore` (see its module doc). `tools::onnx` loads
-sessions and tokenizers. `ort` is pinned `=2.0.0-rc.13`, the version `oar-ocr` (pinned, with
-`default-features = false`) uses: **bump both together**. Linking is per target, decided by the
+sessions and tokenizers. `ort` is pinned `=2.0.0-rc.13` (release candidates break between each
+other: bump it deliberately). Linking is per target, decided by the
 two target-specific `ort` entries in `Cargo.toml` and `build.rs`'s `ort_links_statically`.
 **Keep all three in sync.**
 
