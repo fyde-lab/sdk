@@ -43,13 +43,11 @@ pub(crate) fn tokenizer(path: &Path) -> Result<Tokenizer> {
 /// Held while a model runs (see [`exclusively`]).
 static RUNNING: Mutex<()> = Mutex::new(());
 
-/// Runs `inference` (one run of an on-device model: an embedding, a GLiNER
-/// window) once no other model is running in this process, so they take
-/// turns rather than run side by side. Each already caps its own threads to
-/// half the cores (at most four): side by side, the embedder and GLiNER
-/// would take as many cores again each, during a scraper run's uploads, say.
-/// One run is short (at most a window), so a search's query waits behind
-/// one at most. Process-wide on purpose, since
+/// Runs `inference` (one run of an on-device model: an embedding) once no
+/// other model is running in this process, so they take turns rather than
+/// run side by side. Each already caps its own threads to half the cores (at
+/// most four). One run is short, so a search's query waits behind one at
+/// most. Process-wide on purpose, since
 /// the cores are: every [`crate::Client`] in the process shares it.
 pub(crate) fn exclusively<T>(inference: impl FnOnce() -> T) -> T {
     // A run that panicked leaves nothing to repair: the lock guards no data.

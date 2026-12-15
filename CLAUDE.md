@@ -18,7 +18,7 @@ cargo clippy --workspace --all-targets -- -D warnings  # CI: this + cargo fmt --
 xvfb-run -a cargo test -p fyde-browser-wry -- --ignored  # the real wry webview (needs a display)
 FYDE_PROTO_DIR=../server/protos cargo build  # without buf / network
 RUSTFLAGS="--cfg tokio_unstable" cargo build --features tokio-console  # tokio-console on 127.0.0.1:6669
-FYDE_TEST_MODELS_DIR=/some/dir cargo test -- --ignored multilingual_e5  # real-model tests (also: gliner2_5)
+FYDE_TEST_MODELS_DIR=/some/dir cargo test -- --ignored multilingual_e5  # real-model tests
 ```
 
 - Dev shell: `shell.nix` via direnv. Rust **1.98.1**, pinned by `rust-toolchain.toml` (keep
@@ -85,8 +85,7 @@ encrypts/decrypts, storage adapters (`storage_sqlite.rs`, `SqliteClient`) only r
   inside it). They land there only through `ModelStore::ensure`, which checks size + SHA-256 and
   then renames the file into place. Pin new models to a fixed revision, never a branch.
   `Client::init` never waits on a download: `documents::start_model_loading` loads the embedding
-  model in the background. GLiNER is never preloaded: a scraper run's setup or the first
-  upload loads it, and it's unloaded once idle (`gliner.rs`). Unit tests that `init` a `Client`
+  model in the background. Unit tests that `init` a `Client`
   pass a regular file as `models_dir`. Every model run (a session's `run`) goes
   through `tools::onnx::exclusively`, so models take turns instead of each taking its threads.
 - Every `reqwest` client starts from `tools::http::client_builder` (rustls on `ring`). Keep
@@ -110,11 +109,6 @@ encrypts/decrypts, storage adapters (`storage_sqlite.rs`, `SqliteClient`) only r
 - `users`' `FydeCipherSuite` must match `../server`'s.
 - `scrapers`: a new `ProgressStep` needs wording in every language plus a variant in the
   bindings. `host/helpers.lua`'s names and behaviour are relied on by `../scripts`.
-- `documents::gliner`: keep GLiNER2's input format exactly as `../attributes/pocs/gliner2` has it
-  (prompt pieces, special tokens, lowercased words, the final period, 384/64-word windows,
-  `split_words`). `documents::extraction`: its labels, decoys, descriptions, per-language
-  thresholds and pick rules are that POC's tuned configs (`best_fr_statements.json` for French
-  documents, `best_en.json` for the others): change them only by re-tuning them there.
 
 ## Testing rules
 
@@ -125,7 +119,7 @@ encrypts/decrypts, storage adapters (`storage_sqlite.rs`, `SqliteClient`) only r
   an inline `Arc<Mutex<_>>` capture is.
 - Adapters test themselves for real: `grpc_client.rs`, `crypto.rs`, `storage_sqlite.rs`,
   `tools/sql/sqlite.rs`, `tools/client_dir.rs`, `tools/models` (a local HTTP server),
-  `tools/onnx`, `documents/{embedder,gliner}.rs`, `documents/transcript/` (PDFs built with
+  `tools/onnx`, `documents/embedder.rs`, `documents/transcript/` (PDFs built with
   `lopdf`), `secrets/storage_keystore.rs`, `changelog/storage_settings.rs`,
   `browser-wry/` (needs a display: `xvfb-run`). Real-model and real-webview
   tests are `#[ignore]`. `browser/driver.rs` tests against mocked engines (its engine traits are
@@ -161,21 +155,19 @@ methods, used behind `Arc<dyn Service>`), `models.rs`, `service.rs` and adapters
 - **documents**: no transport. Writes are changelog events, reads are the local cache (FTS5 +
   embeddings, hybrid search). Sub-modules: `attributes/` (typed values, `i64` minor units for
   amounts, never floats; anything needing filtering/sorting becomes a real `Metadata` field;
-  `retain_valid` drops what `check` would refuse, for extracted values; definitions never touch
+  definitions never touch
   the server: the defaults are compiled in (`defaults.rs`, public as `default_attributes`, the
-  one list clients and extraction use), the user's own ones (at most 100, never a default's
+  one list clients and scripts use), the user's own ones (at most 100, never a default's
   name) are `AttributeDefined`/`AttributeRemoved` events, keyed by name, applied to the local
   `custom_attributes` table), `transcript/` (each page's PDF text
   layer via `hayro`; no OCR, so a scan has only whatever text layer it carries),
   `language.rs` (the transcript's language as ISO 639-1, via `whatlang`, set once at upload in
-  `Metadata::language`), `classification/` (zero-shot type + content-based folder guess), `extraction/` (attribute
-  values by `DocumentType`, found by GLiNER2.5 multi from English labels whatever the language,
-  thresholds and descriptions picked by `Metadata::language`: French, else English; never fails an upload; amounts in the currency
-  they're written in, by ISO 4217 code or an English or French symbol or name from
-  `currency.rs`, else the one the document writes most, else EUR), `embedder.rs`, `gliner.rs`
-  (the model is held via `ModelHold`, then unloaded after `attribute_model_idle_timeout`),
-  `thumbnail.rs` (drawn only by the background job; `thumbnail(id)` never draws). Transcription, embedding, classification and extraction run at upload, never
+  `Metadata::language`), `classification/` (zero-shot type + content-based folder guess), `embedder.rs`,
+  `thumbnail.rs` (drawn only by the background job; `thumbnail(id)` never draws). Transcription, embedding and classification run at upload, never
   on consumption. The transcript and attributes travel in the event; embeddings never do.
+  Nothing reads attributes off a document's text: an upload carries those its caller gives
+  (`UploadRequest::attributes`, which scripts set through `fyde.save_document`), checked like
+  any metadata update.
   `upload` refuses as `DuplicateDocument`, before reading it, content already cached here or still
   in flight (under way, or published and not consumed yet: `UploadsInFlight`).
   Which files it accepts (`.pdf` only, by extension) is `is_supported_document`, also exported so

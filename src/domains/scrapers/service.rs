@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use tokio::runtime::Handle;
 use uuid::Uuid;
 
-use crate::domains::documents::{AttributeModel, ModelHold, Service as DocumentsService};
+use crate::domains::documents::Service as DocumentsService;
 use crate::domains::scripts::InstalledScript;
 use crate::{ErrorContext as _, ErrorKind, Result};
 
@@ -65,9 +65,6 @@ pub(super) struct ScrapersClient {
     session: Arc<dyn SessionService>,
     reports: Arc<dyn ReportsService>,
     documents: Arc<dyn DocumentsService>,
-    /// What `documents` reads saved documents' attributes with: loaded and
-    /// held by each run while it sets up (see [`ScrapersClient::set_up`]).
-    attribute_model: Option<Arc<dyn AttributeModel>>,
     on_progress: Option<OnScraperProgress>,
     on_question: Option<OnScraperQuestion>,
     /// What each run's `fyde.browser` webview runs on (see `browser::init`).
@@ -101,7 +98,6 @@ impl ScrapersClient {
         documents: Arc<dyn DocumentsService>,
         on_progress: Option<OnScraperProgress>,
         on_question: Option<OnScraperQuestion>,
-        attribute_model: Option<Arc<dyn AttributeModel>>,
         browser_engine: Option<Arc<dyn WebviewEngine>>,
     ) -> Self {
         Self {
@@ -109,7 +105,6 @@ impl ScrapersClient {
             session,
             reports,
             documents,
-            attribute_model,
             on_progress,
             on_question,
             browser_engine,
@@ -288,61 +283,18 @@ impl Service for ScrapersClient {
     }
 }
 
-/// What a run's setup (see [`ScrapersClient::set_up`]) leaves it with.
-struct Setup {
-    /// Keeps the attribute model loaded until the run is over.
-    _attribute_model: Option<ModelHold>,
-    /// Why loading the attribute model failed, if it did.
-    attribute_model_error: Option<String>,
-}
-
 impl ScrapersClient {
     /// Sets the run under `name` up before its script starts, as the
-    /// [`ProgressStep::SettingUp`] step it announces first: loads the model
-    /// documents' attributes are read with (downloading it first if
-    /// needed), holding it until the returned [`Setup`] drops. Failing to
-    /// load it doesn't fail the run (its uploads then try again, or are
-    /// saved without attributes): only `signal` stopping it does. The step
-    /// is announced through `on_progress`, the run's own progress callback.
-    async fn set_up(
-        &self,
-        name: &str,
-        signal: &StopSignal,
-        on_progress: &OnScraperProgress,
-    ) -> Result<Setup> {
+    /// [`ProgressStep::SettingUp`] step it announces first through
+    /// `on_progress`, the run's own progress callback. Nothing to load
+    /// today: the step is kept so a run reports the same steps as ever.
+    fn set_up(&self, name: &str, on_progress: &OnScraperProgress) {
         on_progress(
             name,
             ProgressEvent::Step {
                 step: ProgressStep::SettingUp,
             },
         );
-
-        let Some(model) = &self.attribute_model else {
-            return Ok(Setup {
-                _attribute_model: None,
-                attribute_model_error: None,
-            });
-        };
-        let hold = model.hold();
-        let loaded = tokio::select! {
-            biased;
-            () = signal.stopped() => return Err(stop::stopped()),
-            loaded = model.load() => loaded,
-        };
-        let attribute_model_error = loaded.err().map(|err| {
-            tracing::warn!(
-                target: "fyde::scrapers",
-                scraper = %name,
-                code = ?err.code(),
-                "failed to load the attribute model while setting the run up, \
-                 its documents will try again: {err}"
-            );
-            err.to_string()
-        });
-        Ok(Setup {
-            _attribute_model: Some(hold),
-            attribute_model_error,
-        })
     }
 
     /// [`Service::run`], filing every document the script saves within
@@ -435,19 +387,11 @@ impl ScrapersClient {
         let on_document_saved: Arc<dyn Fn() + Send + Sync> =
             Arc::new(move || progress.document_saved());
 
-        // Held until the run is over, so its uploads never wait for the
-        // model again. Stopped while setting up: nothing loaded nor saved.
         recorder.record(
             "progress",
             json!({ "kind": "step", "step": ProgressStep::SettingUp.as_str() }),
         );
-        let setup = self.set_up(name, &signal, &on_progress).await?;
-        if let Some(message) = &setup.attribute_model_error {
-            recorder.record(
-                "error",
-                json!({ "action": "setup.attribute_model", "message": message }),
-            );
-        }
+        self.set_up(name, &on_progress);
 
         let cookies = self
             .cookies
@@ -483,10 +427,10 @@ impl ScrapersClient {
         // `stop` can cut short) keeps the name until the script has really
         // stopped, so no other run of it starts alongside, and can still be
         // stopped. Otherwise they're held here through the saves below.
-        let (_name_guard, _stop_registration, _slot, _setup, outcome) =
+        let (_name_guard, _stop_registration, _slot, outcome) =
             tokio::task::spawn_blocking(move || {
                 let outcome = run_script(job);
-                (name_guard, stop_registration, slot, setup, outcome)
+                (name_guard, stop_registration, slot, outcome)
             })
             .await
             .with_context(|| format!("scraper {name:?} task panicked"))?;
@@ -731,7 +675,7 @@ mod tests {
     use super::super::cookies::{FakeCookie, MockService as MockCookiesService};
     use super::super::session::MockService as MockSessionService;
     use super::*;
-    use crate::domains::documents::{MockAttributeModel, MockService as MockDocumentsService};
+    use crate::domains::documents::MockService as MockDocumentsService;
     use crate::domains::scripts::{FakeInstalledScript, FakeScript};
     use std::collections::HashMap;
     use uuid::Uuid;
@@ -760,7 +704,6 @@ mod tests {
             Arc::new(session),
             any_reports(),
             Arc::new(documents),
-            None,
             None,
             None,
             None,
@@ -1114,7 +1057,6 @@ mod tests {
             Some(on_progress),
             None,
             None,
-            None,
         );
 
         let script = r#"
@@ -1168,21 +1110,6 @@ mod tests {
         (cookies, session)
     }
 
-    /// An attribute model loading as `load` says, whose hold sets the
-    /// returned flag once released.
-    fn attribute_model(
-        load: impl Fn() -> Result<()> + Send + Sync + 'static,
-    ) -> (MockAttributeModel, Arc<std::sync::atomic::AtomicBool>) {
-        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let mut model = MockAttributeModel::new();
-        let flag = released.clone();
-        model.expect_hold().times(1).return_once(move || {
-            ModelHold::new(move || flag.store(true, std::sync::atomic::Ordering::SeqCst))
-        });
-        model.expect_load().times(1).returning(load);
-        (model, released)
-    }
-
     async fn run_script_named(client: &ScrapersClient, name: &str, script: &str) -> Result<()> {
         client
             .run(name, script, json!({}), true, true, Vec::new(), false)
@@ -1190,16 +1117,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_sets_up_first_holding_the_attribute_model_until_it_ends() {
+    async fn run_announces_setting_up_first() {
         let (cookies, session) = any_state();
-        let (model, released) = attribute_model(|| Ok(()));
         let events = Arc::new(Mutex::new(Vec::new()));
         let seen = events.clone();
-        let held = released.clone();
-        // Each event also records whether the model was still held then.
         let on_progress: OnScraperProgress = Arc::new(move |_name: &str, event| {
-            let held = !held.load(std::sync::atomic::Ordering::SeqCst);
-            seen.lock().unwrap().push((event, held));
+            seen.lock().unwrap().push(event);
         });
         let client = ScrapersClient::new(
             Arc::new(cookies),
@@ -1208,7 +1131,6 @@ mod tests {
             Arc::new(MockDocumentsService::new()),
             Some(on_progress),
             None,
-            Some(Arc::new(model)),
             None,
         );
         let script = r#"
@@ -1220,98 +1142,14 @@ mod tests {
         assert_eq!(
             *events.lock().unwrap(),
             vec![
-                (
-                    ProgressEvent::Step {
-                        step: ProgressStep::SettingUp
-                    },
-                    true
-                ),
-                (
-                    ProgressEvent::Step {
-                        step: ProgressStep::LoggingIn
-                    },
-                    true
-                ),
+                ProgressEvent::Step {
+                    step: ProgressStep::SettingUp
+                },
+                ProgressEvent::Step {
+                    step: ProgressStep::LoggingIn
+                },
             ]
         );
-        assert!(released.load(std::sync::atomic::Ordering::SeqCst));
-    }
-
-    #[tokio::test]
-    async fn run_goes_on_when_the_attribute_model_fails_to_load() {
-        let (cookies, session) = any_state();
-        let (model, released) =
-            attribute_model(|| Err(crate::ErrorKind::ModelDownloadStatus(503).into()));
-        let client = ScrapersClient::new(
-            Arc::new(cookies),
-            Arc::new(session),
-            any_reports(),
-            Arc::new(MockDocumentsService::new()),
-            None,
-            None,
-            Some(Arc::new(model)),
-            None,
-        );
-
-        run_script_named(&client, "didaxis", TRIVIAL_SCRIPT)
-            .await
-            .unwrap();
-
-        assert!(released.load(std::sync::atomic::Ordering::SeqCst));
-    }
-
-    /// An attribute model whose download never ends.
-    struct HangingModel {
-        loading: Arc<tokio::sync::Notify>,
-    }
-
-    #[async_trait]
-    impl AttributeModel for HangingModel {
-        async fn load(&self) -> Result<()> {
-            self.loading.notify_one();
-            std::future::pending().await
-        }
-
-        fn hold(&self) -> ModelHold {
-            ModelHold::new(|| {})
-        }
-
-        async fn spans(
-            &self,
-            _text: String,
-            _labels: Vec<crate::domains::documents::AttributeLabel>,
-            _threshold: f32,
-            _max_words: usize,
-        ) -> Result<Vec<crate::domains::documents::Span>> {
-            unreachable!("a run never finds spans itself")
-        }
-    }
-
-    #[tokio::test]
-    async fn stop_ends_a_run_still_setting_up_before_it_loads_anything() {
-        let loading = Arc::new(tokio::sync::Notify::new());
-        // No cookie, session nor report expectation: none is touched.
-        let client = Arc::new(ScrapersClient::new(
-            Arc::new(MockCookiesService::new()),
-            Arc::new(MockSessionService::new()),
-            any_reports(),
-            Arc::new(MockDocumentsService::new()),
-            None,
-            None,
-            Some(Arc::new(HangingModel {
-                loading: loading.clone(),
-            })),
-            None,
-        ));
-
-        let run = tokio::spawn({
-            let client = client.clone();
-            async move { run_script_named(&client, "didaxis", TRIVIAL_SCRIPT).await }
-        });
-        loading.notified().await;
-        assert!(client.stop("didaxis"));
-
-        assert_stopped(run.await.unwrap());
     }
 
     /// Script whose `run` asks one question, so a test's `on_question`
@@ -1340,7 +1178,6 @@ mod tests {
             Arc::new(MockDocumentsService::new()),
             None,
             Some(on_question),
-            None,
             None,
         ))
     }
@@ -1535,7 +1372,6 @@ mod tests {
             None,
             None,
             None,
-            None,
         );
 
         assert!(!client.stop("didaxis"));
@@ -1569,7 +1405,6 @@ mod tests {
             any_reports(),
             Arc::new(MockDocumentsService::new()),
             Some(on_progress),
-            None,
             None,
             None,
         ));

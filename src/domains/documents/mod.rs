@@ -4,8 +4,10 @@
 //! **Writes.** `upload` needs a master key and rejects content over
 //! `changelog::MAX_EVENT_BYTES` (`DocumentTooLarge`) or with a known checksum
 //! (`DuplicateDocument`), both before parsing. It then transcribes
-//! (`transcript`), detects the transcript's language (`language`), embeds, classifies (`classification`), extracts attributes
-//! (`extraction`) and publishes an encrypted `DocumentUploaded`. None of these
+//! (`transcript`), detects the transcript's language (`language`), embeds,
+//! classifies (`classification`) and publishes an encrypted
+//! `DocumentUploaded`, carrying the attributes its uploader gave (a script,
+//! reading them off the site it fetched the document from). None of these
 //! steps but the transcript's parsing fails the upload, and none ever runs on
 //! consumption. The document reaches the local cache only when the sync job
 //! consumes it back. `delete_permanently` only publishes a `Deleted` (id
@@ -71,8 +73,6 @@ mod classification;
 mod dev;
 mod embedder;
 mod embedding_cache;
-mod extraction;
-mod gliner;
 mod language;
 mod models;
 mod service;
@@ -177,15 +177,11 @@ pub trait Service: Send + Sync {
     /// only `.pdf` is currently accepted, anything else is rejected with
     /// [`crate::ErrorCode::UnsupportedDocumentExtension`].
     ///
-    /// Its attributes are read from its text by GLiNER (downloaded and
-    /// loaded first if it isn't yet: a scraper run loads it while setting
-    /// up), depending on its type: an invoice's issuer, reference,
-    /// date and total, a payslip's employer, period, gross and net pay, and
-    /// so on (an untyped document's issuer, date and amount). At most one
-    /// value each, and only those valid against the account's attribute
-    /// definitions. Never fails the upload: without the model, or if it
-    /// fails, the document is published without attributes, and uploads
-    /// don't try again for five minutes.
+    /// Its attributes are `request.attributes`, never read off its text:
+    /// a script sets those it reads off the site it fetched the document
+    /// from. Checked against the account's attribute definitions with the
+    /// rest of its metadata, before embedding: an invalid one fails the
+    /// upload.
     async fn upload(&self, request: UploadRequest) -> Result<Uuid>;
 
     /// Fetches a document previously cached in local storage by
@@ -459,30 +455,10 @@ pub(crate) fn init_embedder(models: Arc<ModelStore>) -> Arc<dyn embedder::Embedd
     Arc::new(embedder::OnnxEmbedder::new(models))
 }
 
-/// Initializes GLiNER, which the documents [`Service`] reads uploads'
-/// attributes with, from the models `models` holds: fetched and loaded on
-/// its first use (or [`AttributeModel::load`], as a scraper run's setup
-/// does), never at startup, and unloaded once nothing has used nor held it
-/// for `idle_timeout`.
-pub(crate) fn init_span_finder(
-    models: Arc<ModelStore>,
-    idle_timeout: std::time::Duration,
-) -> Arc<dyn AttributeModel> {
-    Arc::new(gliner::OnnxGliner::new(models, idle_timeout))
-}
-
-#[cfg(test)]
-pub(crate) use gliner::{Label as AttributeLabel, MockSpanFinder as MockAttributeModel, Span};
-/// The model the documents [`Service`] reads uploads' attributes with (see
-/// [`init_span_finder`]), which a scraper run loads, and holds, while it
-/// sets up.
-pub(crate) use gliner::{ModelHold, SpanFinder as AttributeModel};
-
 pub(crate) use service::ModelLoading;
 
 /// Starts downloading (if needed) and loading in memory, in the background,
-/// the model `embedder` (see [`init_embedder`]) runs. Not GLiNER: it's loaded when a scraper run sets up, or by the first
-/// upload needing it (see [`init_span_finder`]). Dropping the returned
+/// the model `embedder` (see [`init_embedder`]) runs. Dropping the returned
 /// [`ModelLoading`] stops whatever is still under way.
 pub(crate) fn start_model_loading(embedder: Arc<dyn embedder::Embedder>) -> ModelLoading {
     service::start_model_loading(embedder)
@@ -542,8 +518,7 @@ pub(crate) fn start_bin_purge_job(
 /// [`crate::ClientConfig`]) for every event [`Service::start_sync`]
 /// consumes. Uploads and searches embed their text with `embedder` (see
 /// [`init_embedder`]), uploads leaving theirs in `cache` for `indexer`, and
-/// are classified with it, and their attributes extracted with
-/// `span_finder` (see [`init_span_finder`]).
+/// are classified with it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn init(
     pool: SqlitePool,
@@ -553,7 +528,6 @@ pub(crate) fn init(
     embedder: Arc<dyn embedder::Embedder>,
     cache: Arc<dyn EmbeddingCache>,
     folders: Arc<dyn crate::domains::folders::Service>,
-    span_finder: Arc<dyn AttributeModel>,
     on_document_change: Option<Arc<dyn Fn(ChangelogEvent) + Send + Sync>>,
 ) -> Arc<dyn Service> {
     let storage = storage_sqlite::SqliteStorage::new(pool);
@@ -568,7 +542,6 @@ pub(crate) fn init(
         cache,
         classification::init(embedder),
         folders,
-        extraction::init(span_finder),
     ))
 }
 

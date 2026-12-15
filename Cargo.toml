@@ -109,9 +109,6 @@ schemars = { version = "1.2.3", features = ["uuid1"] }
 # `tls-ring` uses) for `reqwest`. No default features: they'd bring back
 # `aws-lc-rs`.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-# Parsing the amounts `documents::extraction` reads off documents (already
-# in the tree through `tokenizers`).
-regex = "1.13.1"
 # `fyde.html.select` (`domains/scrapers/host/html.rs`) — re-parses the given
 # HTML string on every call rather than keeping long-lived document handles,
 # same approach and version as `demo-rust-fyde`.

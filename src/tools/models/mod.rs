@@ -61,44 +61,6 @@ pub(crate) const MULTILINGUAL_E5_SMALL_TOKENIZER: Model = Model {
     sha256: "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39",
 };
 
-macro_rules! gliner2_5_multi_url {
-    ($file:literal) => {
-        concat!(
-            "https://huggingface.co/DanKau/gliner2.5-multi-v1-onnx/resolve/",
-            "da404581c727efeec1b0eb6863942e91a73e2aec/",
-            $file
-        )
-    };
-}
-
-/// GLiNER2.5 multi's encoder (`fastino/gliner2.5-multi-v1`, Apache-2.0,
-/// mDeBERTa-v3-base), fp32: the hidden states of a prompt and a text, which
-/// [`GLINER2_5_MULTI_BOUNDARY`] reads entity spans from (see
-/// `documents::gliner`).
-pub(crate) const GLINER2_5_MULTI_ENCODER: Model = Model {
-    name: "gliner2.5-multi-encoder.onnx",
-    url: gliner2_5_multi_url!("onnx/encoder.onnx"),
-    size: 1_111_055_950,
-    sha256: "ab5f77ea6df6de0c8e5be3038d3bd55bb2dfe28b37dfbd2b1248cf17c6073579",
-};
-
-/// GLiNER2.5 multi's span head: scores spans of the words
-/// [`GLINER2_5_MULTI_ENCODER`] encoded against each entity label.
-pub(crate) const GLINER2_5_MULTI_BOUNDARY: Model = Model {
-    name: "gliner2.5-multi-boundary.onnx",
-    url: gliner2_5_multi_url!("onnx/boundary.onnx"),
-    size: 4_923_085,
-    sha256: "131f64aa024ea46a991de880562ffc94c02f8fa7886b8afe03c55d927c9e33e2",
-};
-
-/// [`GLINER2_5_MULTI_ENCODER`]'s tokenizer.
-pub(crate) const GLINER2_5_MULTI_TOKENIZER: Model = Model {
-    name: "gliner2.5-multi.tokenizer.json",
-    url: gliner2_5_multi_url!("tokenizer.json"),
-    size: 16_035_853,
-    sha256: "c62446df87ae18ec98b133f8f84fc449a07cc89bbf8ef192a4cb5f9c53777a7a",
-};
-
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a download may go without receiving a byte before it fails.
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
@@ -1139,13 +1101,7 @@ mod tests {
 
     #[test]
     fn registry_entries_are_pinned() {
-        let registry = [
-            MULTILINGUAL_E5_SMALL,
-            MULTILINGUAL_E5_SMALL_TOKENIZER,
-            GLINER2_5_MULTI_ENCODER,
-            GLINER2_5_MULTI_BOUNDARY,
-            GLINER2_5_MULTI_TOKENIZER,
-        ];
+        let registry = [MULTILINGUAL_E5_SMALL, MULTILINGUAL_E5_SMALL_TOKENIZER];
 
         for model in registry {
             let revision = model

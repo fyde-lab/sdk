@@ -10,9 +10,7 @@
 //! success or stop.
 //!
 //! Once a run holds its name and a slot, it sets up (`set_up`): it announces
-//! `ProgressStep::SettingUp`, then holds and loads the attribute model
-//! (GLiNER) for the whole run, so its uploads never wait for it. A failed load
-//! is logged and recorded in the report, never failing the run. Every run
+//! `ProgressStep::SettingUp`, with nothing to load today. Every run
 //! keeps one report (`reports/`: outcome, steps, found and saved counts, debug
 //! log), completed however it ends. A `Client` uploads every finished run's
 //! report of an installation once, in the background, to the server, which
@@ -225,9 +223,7 @@ pub(crate) enum StorageConfig {
 /// and its debug log; see the private `session`/`cookies`/`reports`
 /// sub-domains), `documents` so
 /// `fyde.save_document` can upload a downloaded document through the SDK's
-/// own encrypted upload path, `attribute_model` (the model `documents`
-/// reads attributes with, `None` if it reads none) for each run to load
-/// while it sets up, and `on_progress`/`on_question` as the
+/// own encrypted upload path, and `on_progress`/`on_question` as the
 /// callbacks `fyde.progress`/`fyde.input` invoke — see
 /// [`crate::ClientConfig::on_scraper_progress`]/
 /// [`crate::ClientConfig::on_scraper_question`]. `report_upload_wake`, if
@@ -236,7 +232,6 @@ pub(crate) enum StorageConfig {
 pub(crate) fn init(
     storage: StorageConfig,
     documents: Arc<dyn DocumentsService>,
-    attribute_model: Option<Arc<dyn crate::domains::documents::AttributeModel>>,
     on_progress: Option<OnScraperProgress>,
     on_question: Option<OnScraperQuestion>,
     browser_engine: Option<Arc<dyn browser::engine::WebviewEngine>>,
@@ -269,7 +264,6 @@ pub(crate) fn init(
         documents,
         on_progress,
         on_question,
-        attribute_model,
         browser_engine,
     ))
 }
