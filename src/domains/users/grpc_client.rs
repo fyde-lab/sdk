@@ -61,7 +61,7 @@ fn to_role(value: i32) -> Role {
 }
 
 /// Parses the `session_id` a response opening a session names it by. Empty
-/// (a server too old to send one) or malformed is an invalid response.
+/// or malformed is an invalid response.
 fn parse_session_id(session_id: &str) -> Result<Uuid> {
     Uuid::parse_str(session_id).map_err(|err| {
         ErrorKind::InvalidResponse(format!("invalid session id {session_id:?}: {err}")).into()

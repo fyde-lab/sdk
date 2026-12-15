@@ -39,8 +39,9 @@ impl ChangelogEvent {
         let (stamp, subject_id, change) = crypto::decrypt_event(secrets, &proto.encrypted_content)
             .await
             .with_context(|| format!("failed to decrypt changelog event {id}"))?;
-        check_recorded_by(&proto.session_id, stamp.session_id)
-            .with_context(|| format!("changelog event {id} names the wrong session"))?;
+        check_recorded_by(&proto.session_id, stamp.session_id).with_context(|| {
+            format!("failed to check the session the server says recorded changelog event {id}")
+        })?;
 
         Ok(Self {
             id,
@@ -55,11 +56,14 @@ impl ChangelogEvent {
 /// the clear) against `encrypted_by`, the one encrypted with the event,
 /// which is what orders and dedupes it (see [`Stamp`]): the server can't
 /// alter that one, so any other session means it misattributed the entry.
-/// An empty `recorded_by` (the server naming none) passes: nothing relies
-/// on it.
+/// The server names one for every entry: none is an invalid entry too.
 fn check_recorded_by(recorded_by: &str, encrypted_by: Uuid) -> Result<()> {
     if recorded_by.is_empty() {
-        return Ok(());
+        return Err(ErrorKind::InvalidChangelogEvent(format!(
+            "the server names no session that recorded it, but session {encrypted_by} \
+             encrypted it"
+        ))
+        .into());
     }
     let recorded_by = Uuid::parse_str(recorded_by)
         .with_context(|| format!("invalid session id {recorded_by:?} returned by server"))?;
@@ -942,15 +946,15 @@ impl<
         let event_type = change.event_type();
         let _sending = self.send_lock.lock().await;
 
-        // Saved by `users` when the session opened: a session opened before
-        // it was has none, and can't publish until signed in again.
+        // Saved by `users` when the session opened, and wiped when it ends:
+        // a signed-out device has none, and can't publish.
         let session_id = self
             .cursor_storage
             .session_id()
             .await
             .context("failed to read this device's session id")?
             .ok_or_else(|| Error::from(ErrorKind::NotSignedIn))
-            .context("no session id saved for this device's session: sign in again")?;
+            .context("no session id saved on this device: not signed in")?;
         // Local state is wiped with the session, so a new one numbers its
         // events from 1.
         let seq = self
@@ -2722,21 +2726,47 @@ mod tests {
         assert_eq!(consumed, 0);
     }
 
-    /// The session an event is ordered and deduped by is the one encrypted
-    /// with it, whether or not the server names one.
+    /// An entry the server names no recording session for is invalid: it
+    /// names one for every entry.
     #[tokio::test]
-    async fn consume_orders_an_event_by_the_session_encrypted_with_it() {
-        let session_id = Uuid::now_v7();
-        let event_id = Uuid::now_v7();
+    async fn consume_rejects_an_event_the_server_names_no_session_for() {
         let proto = ProtoChangelogEvent {
             session_id: String::new(),
             ..stamped_proto_event(
-                event_id,
-                Stamp { session_id, seq: 2 },
+                Uuid::now_v7(),
+                Stamp {
+                    session_id: Uuid::now_v7(),
+                    seq: 1,
+                },
                 Uuid::now_v7(),
                 &Change::DocumentDeleted,
             )
         };
+        let client = client_streaming(vec![proto]);
+
+        let mut consumed = 0;
+        let err = client
+            .consume_once(&mut |_| consumed += 1)
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.code(), crate::ErrorCode::InvalidChangelogEvent);
+        assert!(err.has_context(), "missing context: {err}");
+        assert_eq!(consumed, 0);
+    }
+
+    /// The session an event is ordered and deduped by is the one encrypted
+    /// with it.
+    #[tokio::test]
+    async fn consume_orders_an_event_by_the_session_encrypted_with_it() {
+        let session_id = Uuid::now_v7();
+        let event_id = Uuid::now_v7();
+        let proto = stamped_proto_event(
+            event_id,
+            Stamp { session_id, seq: 2 },
+            Uuid::now_v7(),
+            &Change::DocumentDeleted,
+        );
 
         let mut mock_grpc = counting_grpc();
         mock_grpc
@@ -3774,8 +3804,8 @@ mod tests {
         assert_eq!(*last_sent.lock().unwrap(), 3);
     }
 
-    /// A session opened before `users` saved its id can't stamp its events:
-    /// nothing is sent and no seq is used up.
+    /// A signed-out device has no session id to stamp events with: nothing
+    /// is sent and no seq is used up.
     #[tokio::test]
     async fn send_refuses_to_publish_without_a_saved_session_id() {
         // No `expect_record_event()` nor `expect_save_last_sent_seq()`.
