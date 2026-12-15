@@ -159,6 +159,13 @@ fn window_closed() -> crate::Error {
     ErrorKind::Browser("the browser window was closed".to_string()).into()
 }
 
+fn closed_by_script() -> crate::Error {
+    ErrorKind::Browser(
+        "fyde.browser:close() was called: the browser can't be used again this run".to_string(),
+    )
+    .into()
+}
+
 /// The real [`Service`] implementation, over whichever [`WebviewEngine`]
 /// the platform has: opens its session on first use (see
 /// [`ensure_started`](Self::ensure_started)) and closes it when the driver
@@ -171,6 +178,8 @@ pub(super) struct BrowserDriver {
     handler: Arc<DriverHandler>,
     visible: bool,
     initial_cookies: Vec<Cookie>,
+    /// Set by [`Service::close`], so no later call opens a second webview.
+    released: AtomicBool,
 }
 
 impl BrowserDriver {
@@ -191,6 +200,7 @@ impl BrowserDriver {
             }),
             visible,
             initial_cookies,
+            released: AtomicBool::new(false),
         }
     }
 
@@ -215,6 +225,9 @@ impl BrowserDriver {
     /// on the session, with the lock held, so `Drop` can't close it under
     /// a call.
     fn with_session<T>(&self, action: impl FnOnce(&dyn WebviewSession) -> Result<T>) -> Result<T> {
+        if self.released.load(Ordering::SeqCst) {
+            return Err(closed_by_script());
+        }
         if self.handler.closed.load(Ordering::SeqCst) {
             return Err(window_closed());
         }
@@ -392,6 +405,31 @@ impl Service for BrowserDriver {
             .iter()
             .filter_map(|cookie| from_webview_cookie(cookie, &self.handler.allowed_domains))
             .collect())
+    }
+
+    async fn close(&self) -> Result<Vec<Cookie>> {
+        // Under the session's lock, so no call can open a webview between
+        // the flag going up and the session coming out.
+        let session = {
+            let mut guard = self.session.lock().unwrap_or_else(|p| p.into_inner());
+            self.released.store(true, Ordering::SeqCst);
+            guard.take()
+        };
+        let Some(session) = session else {
+            return Ok(Vec::new());
+        };
+        let cookies = if self.handler.closed.load(Ordering::SeqCst) {
+            Err(window_closed())
+        } else {
+            session.cookies().map(|cookies| {
+                cookies
+                    .iter()
+                    .filter_map(|cookie| to_domain_cookie(cookie, &self.handler.allowed_domains))
+                    .collect()
+            })
+        };
+        session.close();
+        cookies
     }
 
     async fn download(&self, selector: &str, timeout: Duration) -> Result<Vec<u8>> {
@@ -695,6 +733,20 @@ fn from_webview_cookie(cookie: &WebviewCookie, allowed_domains: &[String]) -> Op
         origin: format!("https://{domain}"),
         set_cookie,
     })
+}
+
+/// [`from_webview_cookie`], but scoped to its domain (`Domain=`) rather
+/// than host-only, for [`Service::close`] to hand to `fyde.http`'s jar: a
+/// site's session cookie is routinely set on `example.com` for every
+/// subdomain, and the engine can't say so (see [`to_webview_cookie`], which
+/// widens a saved cookie the same way).
+fn to_domain_cookie(cookie: &WebviewCookie, allowed_domains: &[String]) -> Option<Cookie> {
+    let mut saved = from_webview_cookie(cookie, allowed_domains)?;
+    saved.set_cookie.push_str(&format!(
+        "; Domain={}",
+        cookie.domain.trim_start_matches('.')
+    ));
+    Some(saved)
 }
 
 /// A JS string literal safely encoding `value` — `serde_json`'s string
@@ -1312,5 +1364,42 @@ mod tests {
 
         assert_eq!(cookies.len(), 1);
         assert_eq!(cookies[0].origin, "https://www.example.com");
+    }
+
+    #[tokio::test]
+    async fn close_hands_over_the_allowed_cookies_as_domain_cookies_and_ends_the_browser() {
+        let captured = Captured::default();
+        let mut session = MockWebviewSession::new();
+        session.expect_load_url().times(1).returning(|_| Ok(()));
+        session.expect_cookies().times(1).returning(|| {
+            Ok(vec![
+                webview_cookie("session", "example.com"),
+                webview_cookie("tracker", "evil.example"),
+            ])
+        });
+        session.expect_close().times(1).return_const(());
+        let driver = driver(engine_opening(session, &captured));
+        driver.open("https://example.com/").await.unwrap();
+
+        let cookies = driver.close().await.unwrap();
+
+        assert_eq!(cookies.len(), 1);
+        assert_eq!(cookies[0].origin, "https://example.com");
+        assert_eq!(
+            cookies[0].set_cookie,
+            "session=abc; Path=/; Secure; HttpOnly; Domain=example.com"
+        );
+        assert!(driver.cookies().await.unwrap().is_empty());
+        let err = driver.open("https://example.com/").await.unwrap_err();
+        assert!(err.to_string().contains("close()"), "{err}");
+        assert!(driver.close().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn close_never_opens_a_webview_for_a_run_that_used_none() {
+        let driver = driver(MockWebviewEngine::new());
+
+        assert!(driver.close().await.unwrap().is_empty());
+        assert!(driver.open("https://example.com/").await.is_err());
     }
 }

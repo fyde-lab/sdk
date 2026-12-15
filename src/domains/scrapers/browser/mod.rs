@@ -112,6 +112,17 @@ pub(super) trait Service: Send + Sync {
     /// `driver::to_webview_cookie` for why). Empty, without ever starting
     /// the webview, if this run never used it.
     async fn cookies(&self) -> Result<Vec<Cookie>>;
+
+    /// Closes the webview before the run ends and returns the cookies it
+    /// held for a host in `allowed_domains`, each scoped to its domain
+    /// (`Domain=`), for `fyde.http` to carry on with: a script logs in
+    /// through the browser, then lists and downloads over plain HTTP in the
+    /// same run. Every later call fails (none reopens a webview), and
+    /// [`Service::cookies`] is then empty: the caller now owns them. Empty,
+    /// without ever starting the webview, if this run never used it; an
+    /// error if its window was already closed by the user, whose cookies
+    /// went with it.
+    async fn close(&self) -> Result<Vec<Cookie>>;
 }
 
 /// Builds the real browser service. Never fails on its own —

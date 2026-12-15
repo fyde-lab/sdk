@@ -89,7 +89,7 @@ pub trait WebviewSession: Send + Sync {
     fn cookies(&self) -> Result<Vec<WebviewCookie>>;
 
     /// Closes the webview and drops its data store. Called once, when the
-    /// run ends; [`WebviewHandler::on_closed`] needn't follow.
+    /// run ends or its script calls `fyde.browser:close()`; [`WebviewHandler::on_closed`] needn't follow.
     fn close(&self);
 }
 
