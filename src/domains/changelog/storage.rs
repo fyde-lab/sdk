@@ -59,7 +59,6 @@ pub(crate) trait CursorStorage: Send + Sync {
     /// Persists `seq` as the last seq this device handed out.
     async fn save_last_sent_seq(&self, seq: u64) -> Result<()>;
     /// The id of this device's session, as `users` saved it when the
-    /// session opened, or `None` if it didn't (a session opened before it
-    /// saved one).
+    /// session opened, or `None` while signed out.
     async fn session_id(&self) -> Result<Option<Uuid>>;
 }
