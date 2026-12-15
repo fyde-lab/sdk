@@ -460,6 +460,10 @@ pub(crate) enum ErrorKind {
     InvalidModel(String),
     #[error("onnx runtime error: {0}")]
     Onnx(#[from] ort::Error),
+    /// `tract` failed to load or run a model (see `tools::tract`). Shown
+    /// with its whole chain of causes: tract nests what it was doing.
+    #[error("tract error: {0:#}")]
+    Tract(#[source] tract_onnx::prelude::TractError),
     /// Encoding an image in memory failed (a thumbnail's PNG).
     #[error("image encoding error: {0}")]
     ImageEncoding(#[source] image::ImageError),
@@ -559,9 +563,10 @@ impl ErrorKind {
             ErrorKind::ModelDownloadStatus(_) => ErrorCode::ModelUnavailable,
             ErrorKind::ModelCorrupted(_) => ErrorCode::ModelCorrupted,
             ErrorKind::ModelNotDownloaded(_) => ErrorCode::ModelDownloadFailed,
-            ErrorKind::Onnx(_) | ErrorKind::Tokenizer(_) | ErrorKind::InvalidModel(_) => {
-                ErrorCode::ModelLoadFailed
-            }
+            ErrorKind::Onnx(_)
+            | ErrorKind::Tract(_)
+            | ErrorKind::Tokenizer(_)
+            | ErrorKind::InvalidModel(_) => ErrorCode::ModelLoadFailed,
             #[cfg(ort_load_dynamic)]
             ErrorKind::OnnxRuntimeLoad(_) => ErrorCode::ModelLoadFailed,
         }
